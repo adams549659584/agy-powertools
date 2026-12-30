@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
@@ -168,9 +168,28 @@ test('a remote gap cannot yield an estimate below observed usage at the consumed
   const recent = [10_000, 20_000, 30_000].map(offset => request(BASE + MINUTE + offset));
   const estimate = observe(0.75, [...prefix, ...recent], BASE + 2 * MINUTE);
   assert.equal(sample().hasRemoteGap, true);
-  assert.equal(estimate.observedRequests, 3);
-  assert.equal(estimate.estimateTokens, null);
-  assert.equal(estimate.estimateUsd, null);
+  assert.equal(estimate.observedRequests, 6);
+  assert.equal(estimate.confidence, 'low');
+  assert.ok(Math.abs(estimate.estimateUsd - estimate.observedCostUsd / 0.25) < 1e-6);
+  const usedTokens = [...prefix, ...recent].reduce((sum, r) => sum + r.inputTokens + (r.cacheReadTokens || 0) + (r.outputTokens || 0), 0);
+  assert.ok(Math.abs(estimate.estimateTokens - usedTokens / 0.25) < 1e-3);
+});
+
+test('Issue #896: one drop from another device does not blank the weekly estimate when later usage costs more quota', t => {
+  const { observe, sample } = fixture(t);
+  const requests = [];
+  let fraction = 1, estimate, blank = 0;
+  for (let i = 0; i < 60; i++) {
+    const now = BASE + i * 20 * MINUTE;
+    requests.push(request(now - 10_000));
+    fraction -= i < 25 ? 0.004 : 0.009;
+    estimate = observe(fraction, requests, now);
+    if (i === 15) { fraction -= 0.02; observe(fraction, requests, now + 15 * MINUTE); }
+    if (i > 20 && (estimate.estimateUsd == null || estimate.estimateTokens == null)) blank++;
+  }
+  assert.equal(sample().hasRemoteGap, true);
+  assert.equal(blank, 0);
+  assert.ok(estimate.estimateUsd >= estimate.observedCostUsd / (1 - fraction) - 1e-6);
 });
 
 test('a gap after an uncheckpointed rise can still recover delayed peer usage', t => {
@@ -303,12 +322,12 @@ test('the gap locks only when the checkpoint needed to explain it is evicted', t
   observe(0.9375, local);
   local.push(request(BASE + 10_000));
   observe(0.90625, local, BASE + MINUTE);
-  observe(0.875, local, BASE + 2 * MINUTE);
+  observe(0.8125, local, BASE + 2 * MINUTE);
 
   for (let i = 1; i <= 14; i++) {
     const now = BASE + (2 + i) * MINUTE;
     local.push(request(now - 10_000));
-    observe(0.875 - i / 32, local, now);
+    observe(0.8125 - i / 32, local, now);
   }
   assert.equal(sample().checkpoints.length, 16);
   assert.equal(sample().checkpoints[0].atMs, BASE + MINUTE);
@@ -316,17 +335,17 @@ test('the gap locks only when the checkpoint needed to explain it is evicted', t
   assert.equal(sample().remoteGapLocked, undefined);
 
   local.push(request(BASE + 17 * MINUTE - 10_000));
-  observe(0.875 - 15 / 32, local, BASE + 17 * MINUTE);
+  observe(0.8125 - 15 / 32, local, BASE + 17 * MINUTE);
   assert.equal(sample().checkpoints[0].atMs, BASE + 2 * MINUTE);
   assert.equal(sample().remoteGapLocked, true);
 
   const delayedPeer = request(BASE + MINUTE + 10_000, true);
-  const estimate = observe(0.875 - 15 / 32, [...local, delayedPeer], BASE + 18 * MINUTE);
+  const estimate = observe(0.8125 - 15 / 32, [...local, delayedPeer], BASE + 18 * MINUTE);
   assert.equal(sample().hasRemoteGap, true);
   assert.equal(sample().remoteGapLocked, true);
   assert.equal(estimate.observedRequests, 15);
-  assert.equal(estimate.estimateUsd, null);
-  assert.equal(estimate.estimateTokens, null);
+  // Local requests cost 1/32 each, so the other device no longer affects the estimate.
+  assert.ok(Math.abs(estimate.estimateUsd - 32 * 2.6) < 1e-9);
 });
 
 test('sharedQuotaPool pools multi-email and unattributed SSH peer requests while default false isolates by email (#237)', t => {
@@ -564,4 +583,390 @@ test('Issue #617: idle quota.observe polls skip rewriting quota-samples.json and
   tracker.observe(droppedGroups, [...reqs, request(base + 250_000)], RATES, base + 260_000, EMAIL);
   assert.notEqual(statSync(samplesPath).mtimeMs, flushedSamplesMtime);
   assert.notEqual(statSync(snapshotsPath).mtimeMs, firstSnapshotsMtime);
+});
+
+test('weekly quota cycleStartMs ignores small same-cycle resetTimeMs drift without rebound while preserving real early resets', t => {
+  const HOUR = 3_600_000;
+  const DAY = 24 * HOUR;
+  const WEEK = 7 * DAY;
+  const dir = mkdtempSync(join(tmpdir(), 'agy-quota-weekly-drift-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tracker = createQuotaTracker(dir);
+  const nominalStart = BASE;
+  const initialReset = nominalStart + WEEK;
+  const driftedReset = initialReset + 2 * MINUTE;
+  const earlyReqs = [1, 2, 3, 4, 5].map(i => request(nominalStart + i * HOUR));
+  const laterReqs = [1, 2].map(i => request(nominalStart + 2 * DAY + i * MINUTE));
+
+  tracker.observe(
+    [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.56, resetTimeMs: initialReset }] }],
+    earlyReqs,
+    RATES,
+    nominalStart + 2 * DAY - 30 * MINUTE,
+    EMAIL
+  );
+  const afterDrift = tracker.observe(
+    [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.55, resetTimeMs: driftedReset }] }],
+    [...earlyReqs, ...laterReqs],
+    RATES,
+    nominalStart + 2 * DAY + 10 * MINUTE,
+    EMAIL
+  ).estimates[0];
+
+  assert.equal(afterDrift.cycleStartMs, driftedReset - WEEK);
+  assert.equal(afterDrift.observedRequests, 7);
+  const samples = JSON.parse(readFileSync(join(dir, 'quota-samples.json'), 'utf8'));
+  assert.equal(samples.length, 1);
+  assert.equal(samples[0].resetTimeMs, driftedReset);
+
+  // Real quota rebound on a +2h weekly shift still clips at previous.lastAt
+  const reboundReset = driftedReset + 2 * HOUR;
+  const afterRebound = tracker.observe(
+    [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.96, resetTimeMs: reboundReset }] }],
+    [...earlyReqs, ...laterReqs, request(nominalStart + 2 * DAY + 15 * MINUTE)],
+    RATES,
+    nominalStart + 2 * DAY + 20 * MINUTE,
+    EMAIL
+  ).estimates[0];
+  assert.equal(afterRebound.cycleStartMs, nominalStart + 2 * DAY + 10 * MINUTE);
+  assert.equal(afterRebound.observedRequests, 1);
+});
+
+// Each request below costs 1% of the quota, so every correct estimate is 100 requests' worth.
+const FULL_USD = 100 * 2.6;
+const closeTo = (actual, expected, share, label) => assert.ok(actual != null && Math.abs(actual - expected) <= expected * share, `${label}: ${actual} should be near ${expected}`);
+function restoreTracker(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-quota-restore-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const start = BASE, reset = BASE + 7 * 86_400_000, requests = [];
+  let tracker = createQuotaTracker(dir), now = start + 60 * MINUTE, fraction = 1;
+  const read = (value = fraction, resetOverride = reset) => tracker.observe(
+    [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: Number(value.toFixed(6)), resetTimeMs: resetOverride }] }],
+    requests.slice(), RATES, now, EMAIL).estimates[0];
+  return {
+    read, requests, dir, reset,
+    get now() { return now; },
+    wait(ms) { now += ms; },
+    set(value) { fraction = value; },
+    use(count = 1) { let last; for (let i = 0; i < count; i++) { requests.push(request(now)); now += 10 * MINUTE; fraction -= 0.01; last = read(); } return last; },
+    reload() { tracker.flush(now); tracker = createQuotaTracker(dir); }
+  };
+}
+
+test('a mid-cycle quota restore starts a new baseline when the reset time stays the same (#862)', t => {
+  const q = restoreTracker(t);
+  closeTo(q.use(40).estimateUsd, FULL_USD, 0.01, 'before the restore');
+  q.set(1);
+  q.wait(8 * 3_600_000);
+  for (let used = 1; used <= 40; used++) {
+    const estimate = q.use();
+    if (used >= 3) closeTo(estimate.estimateUsd, FULL_USD, 0.01, `${used}% after the restore`);
+    else assert.ok(estimate.estimateUsd == null || estimate.estimateUsd < FULL_USD * 1.01);
+    if (used === 20) q.reload();
+  }
+});
+
+test('a restore clears an old remote gap instead of hiding the estimate for the rest of the week (#865)', t => {
+  const q = restoreTracker(t);
+  q.use(10);
+  q.set(0.9 - 0.06);
+  q.wait(20 * MINUTE);
+  q.read();
+  q.use(24);
+  assert.equal(JSON.parse(readFileSync(join(q.dir, 'quota-samples.json'), 'utf8')).some(row => row.hasRemoteGap), true);
+  q.set(0.9966);
+  q.wait(3_600_000);
+  q.read();
+  const estimate = q.use(8);
+  closeTo(estimate.estimateUsd, 8 * 2.6 / 0.0834, 0.02, 'after the restore');
+});
+
+test('records already affected by a restore recover on the next reading (#862, #865)', t => {
+  const q = restoreTracker(t);
+  q.use(30);
+  q.set(1);
+  q.wait(3_600_000);
+  q.use(10);
+  q.reload();
+  // Rebuild what an older version saved: one record whose curve contains the rise, without a restore marker.
+  const file = join(q.dir, 'quota-samples.json');
+  const rows = JSON.parse(readFileSync(file, 'utf8'));
+  const active = rows.filter(row => !row.fullMarker);
+  const curve = active.flatMap(row => row.curve).sort((a, b) => a.atMs - b.atMs);
+  const oldest = active.reduce((a, b) => (a.lastAt < b.lastAt ? a : b)), newest = active.find(row => row !== oldest) || oldest;
+  const { clampedLastFullAt, ...row } = newest;
+  writeFileSync(file, JSON.stringify([{ ...row, curve, checkpoints: oldest.checkpoints, hasRemoteGap: true, remoteGapLocked: true }]));
+  const affected = createQuotaTracker(q.dir);
+  q.requests.push(request(q.now));
+  const estimate = affected.observe(
+    [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.89, resetTimeMs: BASE + 7 * 86_400_000 }] }],
+    q.requests, RATES, q.now + 10 * MINUTE, EMAIL).estimates[0];
+  closeTo(estimate.estimateUsd, FULL_USD, 0.02, 'recovered');
+});
+
+test('one wrong high reading does not start a new baseline', t => {
+  const q = restoreTracker(t);
+  q.use(40);
+  q.wait(5 * MINUTE);
+  q.read(0.97);
+  q.wait(5 * MINUTE);
+  q.read();
+  for (let i = 0; i < 25; i++) closeTo(q.use().estimateUsd, FULL_USD, 0.01, `${i + 1} requests after the wrong reading`);
+});
+
+test('quota charged a few minutes late on one device is not treated as another device (#857)', t => {
+  const q = restoreTracker(t);
+  q.use(20);
+  let level = 0.8, estimate;
+  // Five requests finish together. Two percent is charged with them, three more percent four minutes later.
+  for (let round = 0; round < 12; round++) {
+    for (let i = 0; i < 5; i++) q.requests.push(request(q.now + i * 1_000));
+    q.wait(MINUTE);
+    q.set(level - 0.02);
+    q.read();
+    q.wait(4 * MINUTE);
+    level -= 0.05;
+    q.set(level);
+    estimate = q.read();
+    closeTo(estimate.estimateUsd, FULL_USD, 0.01, `round ${round + 1}`);
+    q.wait(20 * MINUTE);
+  }
+  assert.equal(JSON.parse(readFileSync(join(q.dir, 'quota-samples.json'), 'utf8')).some(row => row.hasRemoteGap || row.remoteGapLocked), false);
+  // The same drop without recent local usage still counts as another device.
+  q.wait(3_600_000);
+  q.read();
+  q.wait(4 * MINUTE);
+  q.set(level - 0.03);
+  q.read();
+  assert.equal(JSON.parse(readFileSync(join(q.dir, 'quota-samples.json'), 'utf8')).some(row => row.hasRemoteGap), true);
+});
+
+// Readings every minute while requests run back to back and each one is charged a few minutes later.
+function chargedLate(t, { delay, minutes = 200, remote = {}, usedPerRequest = 0.004 }) {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-quota-late-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tracker = createQuotaTracker(dir), reset = BASE + 5 * 3_600_000, requests = [];
+  let estimate, extra = 0;
+  for (let minute = 1; minute <= minutes; minute++) {
+    const now = BASE + minute * MINUTE;
+    // Work comes in bursts with pauses, so many readings see a charge without a new request.
+    if (minute % 5 < 3) requests.push(request(now - 5_000));
+    extra += remote[minute] || 0;
+    const charged = requests.filter((entry, index) => entry.timestampMs + delay(index) * MINUTE <= now).length;
+    const fraction = 1 - charged * usedPerRequest - extra;
+    if (fraction >= 1) continue;
+    estimate = tracker.observe([{ buckets: [{ bucketId: 'gemini-5h', remainingFraction: Number(fraction.toFixed(6)), resetTimeMs: reset }] }], requests, RATES, now, EMAIL).estimates[0];
+  }
+  tracker.flush?.(BASE + minutes * MINUTE);
+  return { estimate, rows: JSON.parse(readFileSync(join(dir, 'quota-samples.json'), 'utf8')), full: 2.6 / usedPerRequest };
+}
+
+test('late charges during steady use are not counted as another device (#885)', t => {
+  // Charges arrive in groups, at most six minutes after the request.
+  const { estimate, rows, full } = chargedLate(t, { delay: index => 6 - (index % 7), usedPerRequest: 0.007, minutes: 150 });
+  assert.equal(rows.some(row => row.hasRemoteGap || row.remoteGapLocked), false);
+  closeTo(estimate.estimateUsd, full, 0.06, 'steady use');
+});
+
+test('usage from another device is still detected during steady local use (#885)', t => {
+  const { rows } = chargedLate(t, { delay: () => 2, remote: { 104: 0.15 } });
+  assert.equal(rows.some(row => row.hasRemoteGap), true);
+});
+
+test('a restore that left the curve is found through the older checkpoints (#885)', t => {
+  const q = restoreTracker(t);
+  q.use(30);
+  q.reload();
+  // An older version missed the restore and kept only recent curve points, all of them after it.
+  const file = join(q.dir, 'quota-samples.json');
+  const rows = JSON.parse(readFileSync(file, 'utf8'));
+  q.wait(20 * 3_600_000);
+  const curve = [];
+  for (let i = 1; i <= 10; i++) {
+    q.requests.push(request(q.now));
+    q.wait(10 * MINUTE);
+    curve.push({ atMs: q.now, fraction: Number((1 - i * 0.01).toFixed(6)) });
+  }
+  writeFileSync(file, JSON.stringify(rows.map(row => ({ ...row, curve, lastAt: q.now }))));
+  const reopened = createQuotaTracker(q.dir);
+  let estimate;
+  for (let i = 11; i <= 40; i++) {
+    q.requests.push(request(q.now));
+    q.wait(10 * MINUTE);
+    estimate = reopened.observe([{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: Number((1 - i * 0.01).toFixed(6)), resetTimeMs: BASE + 7 * 86_400_000 }] }],
+      q.requests, RATES, q.now, EMAIL).estimates[0];
+  }
+  closeTo(estimate.estimateUsd, FULL_USD, 0.03, 'after passing the old level');
+});
+
+test('observed 100% mid-cycle reset after small (< 5%) pre-reset spend records restore without merging pre-reset usage', t => {
+  const q = restoreTracker(t);
+  // Fresh untouched cycle at 100% creates no quota-samples.json entry.
+  q.read(1);
+  assert.equal(existsSync(join(q.dir, 'quota-samples.json')), false);
+
+  // Spend 3% (< QUOTA_RESTORE_THRESHOLD = 5%) before the official mid-cycle 100% reset.
+  q.use(3);
+  q.wait(10 * MINUTE);
+  const resetAt = q.now;
+  q.set(1);
+  q.read(1);
+
+  const savedAfterReset = JSON.parse(readFileSync(join(q.dir, 'quota-samples.json'), 'utf8'))[0];
+  assert.equal(savedAfterReset.restoredAt, resetAt);
+  assert.equal(savedAfterReset.partialRestore, undefined);
+  assert.equal(savedAfterReset.curve[savedAfterReset.curve.length - 1].fraction, 1);
+  assert.deepEqual(savedAfterReset.checkpoints, []);
+
+  // Post-reset spend of 4% should estimate 100% from post-reset requests only (no +75% inflation).
+  const estimate = q.use(4);
+  assert.equal(estimate.observedRequests, 4);
+  closeTo(estimate.estimateUsd, FULL_USD, 0.01, 'small pre-reset spend before 100% reset');
+});
+
+test('tiny upward jitter below RESET_REBOUND_THRESHOLD (0.995 -> 1.0) does not trigger a restore', t => {
+  const q = restoreTracker(t);
+  q.requests.push(request(q.now));
+  q.wait(5 * MINUTE);
+  q.set(0.995);
+  q.read();
+  q.wait(5 * MINUTE);
+  q.read(1);
+
+  const saved = JSON.parse(readFileSync(join(q.dir, 'quota-samples.json'), 'utf8'))[0];
+  assert.equal(saved.restoredAt, undefined);
+  assert.equal(saved.curve[saved.curve.length - 1].fraction, 0.995);
+});
+
+test('unpolled pre-reset requests billed before an observed 100% reset are excluded', t => {
+  const q = restoreTracker(t);
+  q.use(10);
+  // Two requests finish after the last < 1 poll (0.90) but before the official 100% reset poll.
+  q.wait(5 * MINUTE);
+  q.requests.push(request(q.now), request(q.now + 30_000));
+  q.wait(10 * MINUTE);
+  const resetAt = q.now;
+  q.set(1);
+  q.read(1);
+
+  const estimate = q.use(4);
+  assert.equal(estimate.cycleStartMs, resetAt);
+  assert.equal(estimate.observedRequests, 4);
+  closeTo(estimate.estimateUsd, FULL_USD, 0.01, 'excludes unpolled pre-reset requests');
+});
+
+test('observed 100% reset followed by repeated idle 1.0 polls and first < 1 poll at 0.94 keeps first restoredAt and avoids false partialRestore', async t => {
+  const q = restoreTracker(t);
+  q.use(25);
+  q.wait(10 * MINUTE);
+  const firstResetAt = q.now;
+  q.set(1);
+  q.read(1);
+
+  const samplesPath = join(q.dir, 'quota-samples.json');
+  const resetMtime = statSync(samplesPath).mtimeMs;
+
+  // Settlement-delayed post-reset request arrives while server still reports 1.0 on repeated idle polls.
+  q.wait(2 * MINUTE);
+  q.requests.push(request(q.now));
+  for (let i = 0; i < 3; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    q.wait(2 * MINUTE);
+    q.read(1);
+    assert.equal(statSync(samplesPath).mtimeMs, resetMtime, `idle 1.0 poll ${i + 1} must not rewrite quota-samples.json`);
+  }
+  const savedIdle = JSON.parse(readFileSync(samplesPath, 'utf8'))[0];
+  assert.equal(savedIdle.restoredAt, firstResetAt);
+
+  // Five more post-reset requests finish and the first < 1 poll lands at 0.94 (< QUOTA_RESTORE_FULL = 0.95).
+  for (let i = 0; i < 5; i++) {
+    q.wait(MINUTE);
+    q.requests.push(request(q.now));
+  }
+  q.wait(5 * MINUTE);
+  const estimate = q.read(0.94);
+  const savedAfterDrop = JSON.parse(readFileSync(samplesPath, 'utf8'))[0];
+  assert.equal(savedAfterDrop.restoredAt, firstResetAt);
+  assert.equal(savedAfterDrop.partialRestore, undefined);
+  assert.equal(savedAfterDrop.hasRemoteGap, undefined);
+  assert.equal(estimate.observedRequests, 6);
+  closeTo(estimate.estimateUsd, FULL_USD, 0.01, 'first < 1 poll at 0.94 after 100% reset');
+});
+
+test('faster uncached post-reset burn crossing <= from.fraction retains restore instead of retroactively clearing restoredAt', t => {
+  const q = restoreTracker(t);
+  // Pre-reset: heavily cached traffic (20M cacheReadTokens + 1M inputTokens per 1% => $6/1%, 21M raw tokens/1%).
+  for (let i = 0; i < 30; i++) {
+    q.requests.push({
+      ...request(q.now),
+      inputTokens: 1_000_000,
+      cacheReadTokens: 20_000_000,
+      outputTokens: 0
+    });
+    q.wait(10 * MINUTE);
+    q.set(1 - (i + 1) * 0.01);
+    q.read();
+  }
+
+  // Official mid-cycle 100% reset.
+  q.wait(30 * MINUTE);
+  const resetAt = q.now;
+  q.set(1);
+  q.read(1);
+
+  // Post-reset: faster uncached burn (1M inputTokens = $2/2% => $1/1%, 6x cheaper per % and 42x fewer raw tokens per %!).
+  // Multiple declining readings cross below from.fraction (0.70) down to 0.50.
+  let estimate;
+  for (let i = 1; i <= 25; i++) {
+    q.requests.push({
+      ...request(q.now),
+      inputTokens: 1_000_000,
+      cacheReadTokens: 0,
+      outputTokens: 0
+    });
+    q.wait(10 * MINUTE);
+    q.set(1 - i * 0.02);
+    estimate = q.read();
+    if (i >= 3) {
+      closeTo(estimate.estimateUsd, 100, 0.02, `post-reset step ${i} (fraction ${(1 - i * 0.02).toFixed(2)})`);
+    }
+  }
+  const saved = JSON.parse(readFileSync(join(q.dir, 'quota-samples.json'), 'utf8'))[0];
+  assert.equal(saved.restoredAt, resetAt);
+  assert.equal(estimate.observedRequests, 25);
+  closeTo(estimate.estimateUsd, 100, 0.01, 'retains restore after crossing <= from.fraction');
+});
+
+test('observed 100% reset with resetTimeMs: null updates the active unexpired cycle and keeps saved.resetTimeMs', t => {
+  const q = restoreTracker(t);
+  q.use(20);
+  q.wait(15 * MINUTE);
+  const resetAt = q.now;
+  q.set(1);
+  const atReset = q.read(1, null);
+  assert.equal(atReset.resetTimeMs, null);
+  assert.equal(atReset.cycleStartMs, resetAt);
+
+  const saved = JSON.parse(readFileSync(join(q.dir, 'quota-samples.json'), 'utf8'))[0];
+  assert.equal(saved.resetTimeMs, q.reset);
+  assert.equal(saved.restoredAt, resetAt);
+  assert.equal(saved.curve[saved.curve.length - 1].fraction, 1);
+
+  // Subsequent < 1 readings with restored resetTimeMs use the recorded 100% baseline.
+  const estimate = q.use(6);
+  assert.equal(estimate.cycleStartMs, resetAt);
+  assert.equal(estimate.observedRequests, 6);
+  closeTo(estimate.estimateUsd, FULL_USD, 0.01, 'after null-resetTimeMs 100% reset');
+});
+
+test('a single bogus 100% poll dropping directly back with zero requests still clears restoredAt', t => {
+  const q = restoreTracker(t);
+  q.use(40);
+  q.wait(5 * MINUTE);
+  q.read(1);
+  q.wait(5 * MINUTE);
+  const recovered = q.read(0.6);
+  const saved = JSON.parse(readFileSync(join(q.dir, 'quota-samples.json'), 'utf8'))[0];
+  assert.equal(saved.restoredAt, undefined);
+  closeTo(recovered.estimateUsd, FULL_USD, 0.01, 'recovered after bogus 100% poll');
 });
