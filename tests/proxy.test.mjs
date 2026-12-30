@@ -1454,3 +1454,193 @@ test('HTTPS proxy pooling reuses tunnels, drains retired agents and isolates TLS
     await httpsServer.close();
   }
 });
+
+test('transient proxy timeouts and premature disconnects attach standard transport error codes while non-retryable errors stay codeless', async () => {
+  // 1. HTTP CONNECT proxy that accepts TCP connections and stalls forever
+  const stallConnectProxy = await listenTcp(() => {});
+
+  // 2. HTTP CONNECT proxy that closes immediately after receiving CONNECT
+  const dropConnectProxy = await listenTcp(socket => {
+    socket.once('data', () => socket.end());
+  });
+
+  // 3. SOCKS5 proxy that accepts TCP connections and stalls forever
+  const stallSocksProxy = await listenTcp(() => {});
+
+  // 4. SOCKS5 proxy that closes immediately after receiving greeting
+  const dropSocksProxy = await listenTcp(socket => {
+    socket.once('data', () => socket.end());
+  });
+
+  // 5. HTTP CONNECT proxy that establishes tunnel (200) and then stalls TLS handshake
+  const stallTlsProxy = await listenTcp(socket => {
+    let buf = Buffer.alloc(0);
+    const onData = chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.indexOf('\r\n\r\n') === -1) return;
+      socket.off('data', onData);
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    };
+    socket.on('data', onData);
+  });
+
+  // 6. Forward HTTP proxy that accepts request and stalls response
+  const stallHttpProxy = http.createServer(() => {});
+  await new Promise(resolve => stallHttpProxy.listen(0, '127.0.0.1', resolve));
+
+  // 7. HTTPS server that accepts TLS and HTTP request but never replies (for tunneled request timeout)
+  const targetHost = 'timeout-target.test';
+  const { key, cert } = createSelfSignedCert(targetHost);
+  const stallHttpsServer = await listenHttps({ key, cert }, () => {});
+  const tunnelToStallHttps = await listenTcp(clientSocket => {
+    let buf = Buffer.alloc(0);
+    const onData = chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      const idx = buf.indexOf('\r\n\r\n');
+      if (idx === -1) return;
+      clientSocket.off('data', onData);
+      const rest = buf.subarray(idx + 4);
+      const upstream = net.connect({ host: '127.0.0.1', port: stallHttpsServer.port }, () => {
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (rest.length) upstream.write(rest);
+        clientSocket.pipe(upstream);
+        upstream.pipe(clientSocket);
+      });
+      upstream.on('error', () => clientSocket.destroy());
+      clientSocket.on('error', () => upstream.destroy());
+      clientSocket.once('close', () => upstream.destroy());
+    };
+    clientSocket.on('data', onData);
+  });
+
+  // 8. HTTP 407 proxy and SOCKS5 auth-failure proxy (non-retryable)
+  const auth407Proxy = await listenTcp(socket => {
+    socket.once('data', () => socket.end('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n'));
+  });
+  const socksAuthFailProxy = await listenTcp(socket => {
+    let stage = 0;
+    socket.on('data', () => {
+      if (stage === 0) {
+        stage = 1;
+        socket.write(Buffer.from([0x05, 0x02]));
+      } else if (stage === 1) {
+        stage = 2;
+        socket.write(Buffer.from([0x01, 0x01]));
+      }
+    });
+  });
+
+  try {
+    destroyProxyPools();
+
+    // HTTP CONNECT timeout -> ETIMEDOUT
+    await assert.rejects(
+      () => httpsRequestThroughProxy(`https://${targetHost}/`, `http://127.0.0.1:${stallConnectProxy.port}`, {
+        connectTimeoutMs: 60,
+        timeoutMs: 250,
+        keepAlive: false
+      }),
+      err => err.code === 'ETIMEDOUT' && /代理连接超时/.test(err.message)
+    );
+
+    // HTTP CONNECT premature disconnect -> ECONNRESET
+    await assert.rejects(
+      () => httpsRequestThroughProxy(`https://${targetHost}/`, `http://127.0.0.1:${dropConnectProxy.port}`, {
+        connectTimeoutMs: 500,
+        timeoutMs: 1000,
+        keepAlive: false
+      }),
+      err => err.code === 'ECONNRESET' && /代理提前断开连接/.test(err.message)
+    );
+
+    // SOCKS5 timeout -> ETIMEDOUT
+    await assert.rejects(
+      () => httpsRequestThroughProxy(`https://${targetHost}/`, `socks5://127.0.0.1:${stallSocksProxy.port}`, {
+        connectTimeoutMs: 60,
+        timeoutMs: 250,
+        keepAlive: false
+      }),
+      err => err.code === 'ETIMEDOUT' && /SOCKS5 代理超时/.test(err.message)
+    );
+
+    // SOCKS5 premature disconnect -> ECONNRESET
+    await assert.rejects(
+      () => httpsRequestThroughProxy(`https://${targetHost}/`, `socks5://127.0.0.1:${dropSocksProxy.port}`, {
+        connectTimeoutMs: 500,
+        timeoutMs: 1000,
+        keepAlive: false
+      }),
+      err => err.code === 'ECONNRESET' && /SOCKS5 代理提前断开/.test(err.message)
+    );
+
+    // TLS handshake timeout -> ETIMEDOUT
+    await assert.rejects(
+      () => httpsRequestThroughProxy(`https://${targetHost}/`, `http://127.0.0.1:${stallTlsProxy.port}`, {
+        connectTimeoutMs: 60,
+        timeoutMs: 250,
+        keepAlive: false
+      }),
+      err => err.code === 'ETIMEDOUT' && /TLS 握手超时/.test(err.message)
+    );
+
+    // Forward HTTP request timeout -> ETIMEDOUT
+    const forwardFetcher = createProxyFetcher({
+      proxyUrl: `http://127.0.0.1:${stallHttpProxy.address().port}`,
+      strictProxy: true
+    });
+    await assert.rejects(
+      () => forwardFetcher('http://remote.example/stall', { timeoutMs: 60 }),
+      err => err.code === 'ETIMEDOUT' && /请求超时/.test(err.message)
+    );
+
+    // Tunneled HTTPS request timeout -> ETIMEDOUT
+    await assert.rejects(
+      () => httpsRequestThroughProxy(`https://${targetHost}:${stallHttpsServer.port}/stall`, `http://127.0.0.1:${tunnelToStallHttps.port}`, {
+        tlsOptions: { ca: cert },
+        connectTimeoutMs: 1000,
+        timeoutMs: 80,
+        keepAlive: false
+      }),
+      err => err.code === 'ETIMEDOUT' && /请求超时/.test(err.message)
+    );
+
+    // Non-retryable errors must remain without transport err.code
+    await assert.rejects(
+      () => httpsRequestThroughProxy(`https://${targetHost}/`, 'not-a-valid-proxy', { keepAlive: false }),
+      err => err.code === undefined && /代理地址格式无效/.test(err.message)
+    );
+
+    await assert.rejects(
+      () => httpsRequestThroughProxy(`https://${targetHost}/`, `http://127.0.0.1:${auth407Proxy.port}`, { keepAlive: false }),
+      err => err.code === undefined && /407/.test(err.message)
+    );
+
+    await assert.rejects(
+      () => httpsRequestThroughProxy(`https://${targetHost}/`, `socks5://user:bad@127.0.0.1:${socksAuthFailProxy.port}`, { keepAlive: false }),
+      err => err.code === undefined && /SOCKS5 代理认证失败/.test(err.message)
+    );
+
+    const ac = new AbortController();
+    ac.abort(new Error('user cancelled'));
+    await assert.rejects(
+      () => httpsRequestThroughProxy(`https://${targetHost}/`, `http://127.0.0.1:${stallConnectProxy.port}`, {
+        signal: ac.signal,
+        keepAlive: false
+      }),
+      err => err.code === undefined && /user cancelled/.test(err.message)
+    );
+  } finally {
+    destroyProxyPools();
+    await stallConnectProxy.close();
+    await dropConnectProxy.close();
+    await stallSocksProxy.close();
+    await dropSocksProxy.close();
+    await stallTlsProxy.close();
+    stallHttpProxy.closeAllConnections();
+    await new Promise(resolve => stallHttpProxy.close(resolve));
+    await tunnelToStallHttps.close();
+    await stallHttpsServer.close();
+    await auth407Proxy.close();
+    await socksAuthFailProxy.close();
+  }
+});

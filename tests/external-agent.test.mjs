@@ -18,8 +18,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
+import net from 'node:net';
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
-import { completeText } from '../lib/ai-provider.mjs';
+import { completeAgentTurn, completeText } from '../lib/ai-provider.mjs';
+import { createProxyFetcher, destroyProxyPools } from '../lib/proxy.mjs';
 import {
   computeLineDiffStats,
   computeTelemetrySnapshot,
@@ -3811,6 +3813,82 @@ test('Direct worker actually retries a terminated response with UND_ERR_SOCKET',
   assert.equal(calls, 2);
   assert.equal(result.ok, true, result.error);
   assert.equal(result.text, 'Recovered after socket interruption');
+});
+
+test('Direct worker retries a proxied TLS 握手超时 error propagated with ETIMEDOUT through completeAgentTurn', async t => {
+  const sockets = new Set();
+  const stallTlsProxy = net.createServer(socket => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+    let buf = Buffer.alloc(0);
+    const onData = chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.indexOf('\r\n\r\n') === -1) return;
+      socket.off('data', onData);
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    };
+    socket.on('data', onData);
+  });
+  await new Promise((resolve, reject) => {
+    stallTlsProxy.once('error', reject);
+    stallTlsProxy.listen(0, '127.0.0.1', resolve);
+  });
+  t.after(async () => {
+    destroyProxyPools();
+    for (const socket of sockets) socket.destroy();
+    await new Promise(resolve => stallTlsProxy.close(resolve));
+  });
+
+  const proxyUrl = `http://127.0.0.1:${stallTlsProxy.address().port}`;
+  const proxyFetcher = createProxyFetcher({ proxyUrl, strictProxy: true });
+  const failingProxyFetcher = (url, init) => proxyFetcher(url, {
+    ...init,
+    connectTimeoutMs: 60,
+    timeoutMs: 150,
+    keepAlive: false
+  });
+
+  // 1. Verify completeAgentTurn propagates ETIMEDOUT transportCode for the proxied TLS 握手超时 error
+  const turnRes = await completeAgentTurn({
+    provider: 'FixtureRelay',
+    protocol: 'openai',
+    baseUrl: 'https://relay.example/v1',
+    apiKey: 'sk-fix',
+    model: 'gpt-6.2-sol',
+    messages: [{ role: 'user', content: 'ping' }],
+    stream: false,
+    fetcher: failingProxyFetcher
+  });
+  assert.equal(turnRes.ok, false);
+  assert.equal(turnRes.transportCode, 'ETIMEDOUT');
+  assert.match(turnRes.error, /TLS 握手超时/);
+
+  // 2. Verify runDirectWorker retries the proxied TLS 握手超时 failure and succeeds on attempt 2
+  let attempts = 0;
+  const { service, cwd } = makeDirectWorkerFixture(t, {
+    fetcher: async (url, init) => {
+      attempts += 1;
+      if (attempts === 1) {
+        return failingProxyFetcher(url, init);
+      }
+      return Response.json({
+        id: 'chatcmpl_tls_retry',
+        choices: [{
+          message: { role: 'assistant', content: 'Recovered after proxied TLS handshake timeout' },
+          finish_reason: 'stop'
+        }],
+        usage: { prompt_tokens: 12, completion_tokens: 7 }
+      });
+    }
+  });
+  const result = await service.runWorker({
+    prompt: 'Retry proxied TLS handshake timeout',
+    cwd,
+    enableProviderWebSearch: false
+  });
+  assert.equal(attempts, 2);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.text, 'Recovered after proxied TLS handshake timeout');
 });
 
 test('Issue #228: Direct-API subagents honor externalWorkerEffort across ask, runWorker, continueWorker, listWorkers, and persist reasoningEffort cleanly', async t => {
