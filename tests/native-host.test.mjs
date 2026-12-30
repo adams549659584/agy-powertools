@@ -264,7 +264,7 @@ test('local state revises cached pricing at UTC midnight and sends settings chan
   assert.equal(parses, 2);
 
   writeFileSync(join(dataDir, 'pricing.json'), JSON.stringify({
-    rates: [{ model: 'gemini-4-argon', input: 7, cache: 0, output: 0 }]
+    rates: [{ model: 'gemini-argon', input: 7, cache: 0, output: 0 }]
   }));
   const newPricing = await state(nextDay.stateRev);
   assert.equal(newPricing.costUsd, 14);
@@ -907,8 +907,8 @@ test('Saving pasted text rejects a linked destination directory', async t => {
 
 test('Issue #264: pricedSession computes cacheSavingsUsd and multi-model breakdown while hiding single-model breakdown and aux calls', () => {
   const rates = [
-    { model: 'gemini-4-neon', input: 3, cache: 0.15, output: 15 },
-    { model: 'gemini-4-hydrogen', input: 1.5, cache: 0.075, output: 7.5 }
+    { model: 'gemini-neon', input: 3, cache: 0.15, output: 15 },
+    { model: 'gemini-hydrogen', input: 1.5, cache: 0.075, output: 7.5 }
   ];
   const multiParsed = {
     turns: [{ stepIndexStart: 0, stepIndexEnd: 10 }],
@@ -925,7 +925,7 @@ test('Issue #264: pricedSession computes cacheSavingsUsd and multi-model breakdo
 
   // Model breakdown merges Neon (High) + Neon (Medium), excludes compaction aux request, sorts by totalTokens desc
   assert.equal(priced.modelBreakdown.length, 2);
-  assert.equal(priced.modelBreakdown[0].id, 'gemini-4-neon');
+  assert.equal(priced.modelBreakdown[0].id, 'gemini-neon');
   assert.equal(priced.modelBreakdown[0].shortName, 'Neon');
   assert.equal(priced.modelBreakdown[0].requestCount, 2);
   assert.equal(priced.modelBreakdown[0].totalTokens, 616_500);
@@ -933,7 +933,7 @@ test('Issue #264: pricedSession computes cacheSavingsUsd and multi-model breakdo
   const expectedNeonCost = (15_000 * 3 + 600_000 * 0.15 + 1_500 * 15) / 1e6;
   assert.ok(Math.abs(priced.modelBreakdown[0].costUsd - expectedNeonCost) < 1e-9);
 
-  assert.equal(priced.modelBreakdown[1].id, 'gemini-4-hydrogen');
+  assert.equal(priced.modelBreakdown[1].id, 'gemini-hydrogen');
   assert.equal(priced.modelBreakdown[1].shortName, 'Hydrogen');
   assert.equal(priced.modelBreakdown[1].requestCount, 1);
   assert.equal(priced.modelBreakdown[1].totalTokens, 122_000);
@@ -1957,4 +1957,81 @@ test('Issue #649: leaked NODE_OPTIONS=--use-env-proxy / NODE_USE_ENV_PROXY=1 emi
   const health = await host.health();
   assert.equal(health.debugPortReached, true, 'direct loopback fallback must reach /json/list when leaked env proxy breaks fetch');
   assert.equal(health.lastPollError, null);
+});
+
+test('#835 native host attaches local externalRuntimeBusy to state replies and defers automatic update.install', async t => {
+  const appDataDir = mkdtempSync(join(tmpdir(), 'agy-host-835-'));
+  const previous = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  process.env.ANTIGRAVITY_APP_DATA_DIR = appDataDir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    else process.env.ANTIGRAVITY_APP_DATA_DIR = previous;
+    rmSync(appDataDir, { recursive: true, force: true });
+  });
+  const conversationId = 'conv-835';
+  const logs = join(appDataDir, 'brain', conversationId, '.system_generated', 'logs');
+  mkdirSync(logs, { recursive: true });
+  writeFileSync(join(logs, 'transcript.jsonl'), '{}\n');
+
+  const installCalls = [];
+  const { rpc, dataDir } = await startHost(t, {
+    evaluateProbe: () => ({ result: { value: { isHub: true } } }),
+    options: {
+      settings: { get: () => ({ enabled: true, autoCheckUpdates: true, autoInstallUpdates: true, updateChannel: 'stable' }) },
+      parseSessionData: id => ({ conversationId: id, requests: [] }),
+      installUpdate: async opts => {
+        installCalls.push(opts);
+        return { status: 'preparing', version: opts.expectedVersion, attemptId: opts.attemptId };
+      }
+    }
+  });
+
+  const workerFile = join(dataDir, 'external-workers', 'live-status', 'codex_host_835.json');
+  const writeWorker = status => {
+    mkdirSync(join(dataDir, 'external-workers', 'live-status'), { recursive: true });
+    writeFileSync(workerFile, JSON.stringify({
+      updatedAt: Date.now(),
+      record: status === 'running'
+        ? { sessionId: 'codex_host_835', runId: 'run_h1', status: 'running', pid: process.pid, startedAt: Date.now() - 1000, updatedAt: Date.now() }
+        : { sessionId: 'codex_host_835', runId: 'run_h1', status: 'completed', finishedAt: Date.now(), updatedAt: Date.now() }
+    }));
+  };
+
+  // 1. 活跃子代理存在时，自动安装被拒绝并返回 external-workers-active，state 也附带 externalRuntimeBusy: true。
+  writeWorker('running');
+  const deferred = await rpc('update.install', undefined, {
+    version: '2.99.0',
+    automatic: true,
+    attemptId: 'attempt-835-1',
+    channel: 'stable'
+  });
+  assert.deepEqual(deferred, { status: 'skipped', reason: 'external-workers-active' });
+  assert.equal(installCalls.length, 0);
+
+  const busyState = await rpc('state', undefined, { conversationId });
+  assert.equal(busyState.externalRuntimeBusy, true);
+  const unchangedBusy = await rpc('state', undefined, { conversationId, knownRev: busyState.stateRev });
+  assert.equal(unchangedBusy.unchanged, true);
+  assert.equal(unchangedBusy.externalRuntimeBusy, true);
+
+  // 2. 手动更新（无 automatic）在有活跃子代理时不受阻塞且不传 automatic。
+  const manual = await rpc('update.install', undefined, { version: '2.99.0' });
+  assert.equal(manual.status, 'preparing');
+  assert.equal(installCalls.length, 1);
+  assert.equal(installCalls[0].automatic, undefined);
+
+  // 3. 子代理完成后，实时检测立即放行自动更新并透传 automatic: true，同时刷新缓存后的 state 返回 false。
+  writeWorker('completed');
+  const auto = await rpc('update.install', undefined, {
+    version: '2.99.0',
+    automatic: true,
+    attemptId: 'attempt-835-2',
+    channel: 'stable'
+  });
+  assert.equal(auto.status, 'preparing');
+  assert.equal(installCalls.length, 2);
+  assert.equal(installCalls[1].automatic, true);
+
+  const idleState = await rpc('state', undefined, { conversationId, knownRev: busyState.stateRev });
+  assert.equal(idleState.externalRuntimeBusy, undefined);
 });

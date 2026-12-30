@@ -53,6 +53,25 @@ function createFakeVault(initial = {}, hashOf = v => `H_${String(v)}`) {
   };
 }
 
+test('automatic switching picks the account with the most quota left, counting the week and the plan', async () => {
+  const { planQuotaWeight } = await import('../lib/dashboard.mjs');
+  const now = 1_795_700_000_000;
+  const acct = (id, fiveHour, weekly, tier = { name: 'Google AI Pro' }) => ({
+    id, hasCredential: true, tier,
+    groups: [{ displayName: 'Gemini Models', buckets: [
+      { bucketId: 'gemini-5h', window: '5h', remainingFraction: fiveHour, resetTimeMs: now + 3600_000 },
+      { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: weekly, resetTimeMs: now + 3 * 86400_000 }
+    ] }]
+  });
+  const order = (...list) => rankAutoSwitchCandidates(list, 'active', 'gemini', now, 0.05, { planWeight: planQuotaWeight }).map(item => item.acct.id);
+  assert.deepEqual(order(acct('low-week', 0.8, 0.4), acct('full-week', 0.8, 0.9)), ['full-week', 'low-week']);
+  assert.deepEqual(order(acct('low-week', 0.81, 0.2), acct('full-week', 0.8, 0.9)), ['full-week', 'low-week']);
+  assert.deepEqual(order(acct('nearly-used', 0.2, 0.9), acct('fresh', 0.95, 0.5)), ['fresh', 'nearly-used']);
+  assert.deepEqual(order(acct('pro', 0.9, 0.9), acct('ultra5', 0.6, 0.6, { name: 'Google AI Ultra 5x' }), acct('ultra20', 0.4, 0.4, { name: 'Google AI Ultra 20x' })), ['ultra20', 'ultra5', 'pro']);
+  assert.deepEqual(order(acct('free', 0.9, 0.9, { id: 'free-tier' }), acct('pro', 0.5, 0.5)), ['pro', 'free']);
+  assert.equal(planQuotaWeight(null), 1);
+});
+
 test('accountBucketStatus, countdowns, and selectAutoSwitchCandidate work accurately without middle dots', () => {
   const now = 1_700_000_000_000;
   const rawOk = { bucketId: 'g-5h', window: '5h', remainingFraction: 0.72, resetTimeMs: now + 3600_000 };
@@ -239,8 +258,8 @@ test('quota tracker isolates cycle samples by accountKey without cross-account b
   try {
     const tracker = createQuotaTracker(dir);
     const now = 1_700_000_000_000;
-    const reqs = [{ model: 'gemini-4-neon', timestampMs: now - 600_000, inputTokens: 1000, cacheReadTokens: 0, outputTokens: 500 }];
-    const rates = [{ model: 'gemini-4-neon', input: 3, output: 15, cache: 0.15 }];
+    const reqs = [{ model: 'gemini-neon', timestampMs: now - 600_000, inputTokens: 1000, cacheReadTokens: 0, outputTokens: 500 }];
+    const rates = [{ model: 'gemini-neon', input: 3, output: 15, cache: 0.15 }];
     tracker.observe([{ buckets: [{ bucketId: 'gemini-5h', remainingFraction: 0.8, resetTimeMs: now + 3600_000 }] }], reqs, rates, now, 'alpha@example.com');
     tracker.observe([{ buckets: [{ bucketId: 'gemini-5h', remainingFraction: 0.5, resetTimeMs: now + 7200_000 }] }], reqs, rates, now + 1000, 'beta@example.com');
 
@@ -1005,7 +1024,7 @@ test('quota tracker account timeline isolates multi-account quota estimates and 
   try {
     const tracker = createQuotaTracker(dir);
     const base = 1_795_000_000_000;
-    const rates = [{ model: 'gemini-4-neon', input: 2, output: 12, cache: 0.2 }];
+    const rates = [{ model: 'gemini-neon', input: 2, output: 12, cache: 0.2 }];
     const makeReq = (id, ts, inputTokens = 500_000) => ({
       id,
       model: 'Gemini 4 Neon (High)',
@@ -1176,7 +1195,7 @@ test('quota tracker uses incremental checkpoint calibration when cross-device us
     const tracker = createQuotaTracker(dir);
     const base = 1_795_400_000_000;
     const weeklyReset = base + 6 * 86400_000;
-    const rates = [{ model: 'gemini-4-neon', input: 2, output: 12, cache: 0.2 }];
+    const rates = [{ model: 'gemini-neon', input: 2, output: 12, cache: 0.2 }];
     const mkReq = (id, ts, inputTokens = 1_000_000) => ({
       id, model: 'Gemini 4 Neon (High)', timestampMs: ts, durationMs: 1000,
       inputTokens, cacheReadTokens: 0, outputTokens: 50_000 // cost = $2 + $0.6 = $2.60
@@ -1684,7 +1703,7 @@ test('QuickPopover reuses full panels across all 6 tabs with lazy loading, badge
   const sampleDashboard = {
     activeAccountEmail: 'alice@example.com',
     accountEmails: ['alice@example.com'],
-    pricing: { rates: [{ model: 'gemini-4-neon', input: 2, output: 12, cache: 0.2 }] },
+    pricing: { rates: [{ model: 'gemini-neon', input: 2, output: 12, cache: 0.2 }] },
     requests: [
       { id: 'r1', timestampMs: now - 3600_000, model: 'Gemini 4 Neon', inputTokens: 1000, cacheReadTokens: 3000, outputTokens: 500, costUsd: 0.12, status: 'success', tps: 42, ttftMs: 1200, cacheHitPercent: 75, conversationId: 'conv-1', accountEmail: 'alice@example.com' }
     ],
@@ -1877,8 +1896,8 @@ test('Pricing provides standard vs API promo basis switch, clean single-row rate
       status: 'live',
       checkedAt: '2026-11-24T10:00:00Z',
       rates: [
-        { model: 'gemini-4-carbon', input: 2, output: 10, cache: 0.1, until: futureUntil, next: { input: 4, output: 20, cache: 0.2 }, source: 'https://aistudio.google.com/docs/pricing' },
-        { model: 'gemini-4-neon', input: 3, output: 15, cache: 0.15, source: 'https://aistudio.google.com/docs/pricing' }
+        { model: 'gemini-carbon', input: 2, output: 10, cache: 0.1, until: futureUntil, next: { input: 4, output: 20, cache: 0.2 }, source: 'https://aistudio.google.com/docs/pricing' },
+        { model: 'gemini-neon', input: 3, output: 15, cache: 0.15, source: 'https://aistudio.google.com/docs/pricing' }
       ]
     },
     requests: [
@@ -1898,8 +1917,8 @@ test('Pricing provides standard vs API promo basis switch, clean single-row rate
   assert.equal(ui.find(priceTree, 'agy-pricing-mode-standard')?.props?.['aria-pressed'], true);
   assert.equal(ui.find(priceTree, 'agy-pricing-mode-promo')?.props?.['aria-pressed'], false);
 
-  const carbonRow = ui.findAll(priceTree, n => n.type === 'tr' && n.props?.['data-model'] === 'gemini-4-carbon')[0];
-  const neonRow = ui.findAll(priceTree, n => n.type === 'tr' && n.props?.['data-model'] === 'gemini-4-neon')[0];
+  const carbonRow = ui.findAll(priceTree, n => n.type === 'tr' && n.props?.['data-model'] === 'gemini-carbon')[0];
+  const neonRow = ui.findAll(priceTree, n => n.type === 'tr' && n.props?.['data-model'] === 'gemini-neon')[0];
   assert.ok(carbonRow && neonRow);
   const carbonText = ui.collectText(carbonRow);
   assert.equal(ui.find(carbonRow, 'agy-price-promo-tag'), null);
@@ -1938,7 +1957,7 @@ test('Pricing provides standard vs API promo basis switch, clean single-row rate
   assert.equal(changes[0].pricingMode, 'promo');
   priceTree = ui.renderPricing({ ...sampleDash, pricing: { ...sampleDash.pricing, mode: 'promo' } });
   assert.equal(ui.find(priceTree, 'agy-pricing-mode-promo')?.props?.['aria-pressed'], true);
-  const promoCarbonRow = ui.findAll(priceTree, n => n.type === 'tr' && n.props?.['data-model'] === 'gemini-4-carbon')[0];
+  const promoCarbonRow = ui.findAll(priceTree, n => n.type === 'tr' && n.props?.['data-model'] === 'gemini-carbon')[0];
   const promoTag = ui.find(promoCarbonRow, 'agy-price-promo-tag');
   assert.equal(promoTag?.props?.['data-active'], 'true');
   const promoText = ui.collectText(promoCarbonRow);
@@ -2047,6 +2066,9 @@ test('accountSupportsModel blocks incompatible Free/model accounts and rankAutoS
   assert.equal(accountSupportsModel(freeAcct, 'Claude Opus 5.5', 'claude'), false);
   assert.equal(accountSupportsModel(freeAcct, 'Orchestrator (Claude Opus 5.5)', 'claude'), false);
   assert.equal(accountSupportsModel(freeAcct, 'Gemini 4 Carbon (High)', 'gemini'), false);
+  assert.equal(accountSupportsModel(freeAcct, 'Gemini Carbon (High)', 'gemini'), false);
+  assert.equal(accountSupportsModel(freeAcct, 'Gemini Neon (XHigh)', 'gemini'), false);
+  assert.equal(accountSupportsModel(noClaude, 'Gemini Carbon (High)', 'gemini'), true);
   assert.equal(accountSupportsModel(noClaude, 'Claude Opus 5.5', 'claude'), false);
   assert.equal(accountSupportsModel(proTicking, 'Orchestrator (Claude Opus 5.5)', 'claude'), true);
 
@@ -2816,7 +2838,7 @@ test('Token unit (compact/zh), silent live FX currency display (USD/CNY with 6.7
     pricing: {
       mode: 'standard',
       rates: [
-        { model: 'gemini-4-carbon', input: 4, output: 20, cache: 0.2, cacheWrite: 5, until: '2099-01-01', next: { input: 4, output: 20, cache: 0.2, cacheWrite: 5 } }
+        { model: 'gemini-carbon', input: 4, output: 20, cache: 0.2, cacheWrite: 5, until: '2099-01-01', next: { input: 4, output: 20, cache: 0.2, cacheWrite: 5 } }
       ]
     },
     requests: [
@@ -3601,18 +3623,20 @@ test('v2.17.2 UI: Progress supports failed/skipped & stops spinning when idle, N
   assert.ok(autoUi.find(betaTree, 'agy-setting-row-betaActivityTranslate'));
   assert.ok(autoUi.find(betaTree, 'agy-setting-betaActivityTranslate'));
 
-  // Turning off betaThinkingTranslate still keeps betaActivityTranslate visible with shared engine, target language & clear cache controls
+  // Turning off betaThinkingTranslate still keeps betaActivityTranslate visible with shared top-level engine, target language & clear cache controls
   autoUi.find(betaTree, 'agy-setting-betaThinkingTranslate').props.onCheckedChange(false);
   betaTree = autoUi.renderSettings();
   assert.equal(autoUi.find(betaTree, 'agy-setting-row-betaThinkingOptions'), null);
   assert.ok(autoUi.find(betaTree, 'agy-setting-row-betaActivityTranslate'));
   assert.ok(autoUi.find(betaTree, 'agy-setting-row-betaActivityOptions'));
-  assert.ok(autoUi.find(betaTree, 'agy-beta-activity-engine-select'));
-  assert.ok(autoUi.find(betaTree, 'agy-beta-activity-target-lang-select'));
+  assert.ok(autoUi.find(betaTree, 'agy-beta-engine-select'));
+  assert.ok(autoUi.find(betaTree, 'agy-beta-target-lang-select'));
+  assert.equal(autoUi.find(betaTree, 'agy-beta-activity-engine-select'), null);
+  assert.equal(autoUi.find(betaTree, 'agy-beta-activity-target-lang-select'), null);
   assert.ok(autoUi.find(betaTree, 'agy-beta-activity-clear-cache'));
-  autoUi.find(betaTree, 'agy-beta-activity-engine-select-ai').props.onClick();
+  autoUi.find(betaTree, 'agy-beta-engine-select-ai').props.onClick();
   assert.deepEqual({ ...changes.at(-1) }, { betaThinkingEngine: 'ai' });
-  autoUi.find(betaTree, 'agy-beta-activity-target-lang-select-en').props.onClick();
+  autoUi.find(betaTree, 'agy-beta-target-lang-select-en').props.onClick();
   assert.deepEqual({ ...changes.at(-1) }, { betaTranslateTargetLang: 'en' });
   autoUi.find(betaTree, 'agy-beta-activity-clear-cache').props.onClick();
   assert.equal(clearCacheCalls, 1);
@@ -4540,6 +4564,45 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   assert.match(panelsSrc, /\.pt-provider-modal\{max-width:520px/);
 });
 
+test('Issue #871: a subagent without a measured context size shows neither 0% nor 100%', () => {
+  const worker = (sessionId, usage) => ({
+    sessionId,
+    role: 'Codex run',
+    status: 'completed',
+    backend: 'codex',
+    model: 'gpt-6.3-astra',
+    permission: 'read-only',
+    contextWindow: { usedTokens: 0, maxTokens: 1_000_000, usedPercent: 0, cachedTokens: 0, newInputTokens: 0, cacheHitPercent: 0, usageSource: 'unavailable' },
+    usage,
+    turns: []
+  });
+  const finished = worker('sub_unknown_1', { inputTokens: 4_220_000, cachedInputTokens: 3_970_000, outputTokens: 0, totalTokens: 4_220_000 });
+  const fresh = worker('sub_fresh_1', { inputTokens: 0, outputTokens: 0, totalTokens: 0 });
+  const status = { ok: true, active: [], recent: [finished, fresh] };
+  const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+    externalWorkers: () => status,
+    externalWorkerDetail: id => status.recent.find(item => item.sessionId === id) || null,
+    getExternalWorkerStatus: async () => status
+  });
+
+  const overview = ui.renderOverviewExternalWorkers();
+  assert.equal(ui.find(overview, 'agy-external-worker-row-ctx-sub_unknown_1'), null);
+  assert.equal(ui.collectText(ui.find(overview, 'agy-external-worker-row-tok-sub_unknown_1')).trim(), '4.22M');
+  assert.equal(ui.collectText(ui.find(overview, 'agy-external-worker-row-ctx-sub_fresh_1')).trim(), '0%');
+
+  let tree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_unknown_1' });
+  const trigger = ui.find(tree, 'agy-ext-subagent-ctx-trigger');
+  assert.equal(ui.collectText(trigger).trim(), '4.22M');
+  assert.equal(trigger.props.style.color, 'var(--muted-foreground)');
+  trigger.props.onClick();
+  tree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_unknown_1' });
+  const popover = ui.collectText(ui.find(tree, 'agy-ext-subagent-ctx-popover'));
+  assert.ok(popover.includes('- / 1M'), popover);
+  assert.ok(popover.includes('累计输入'));
+  assert.equal(popover.includes('%'), false, popover);
+  assert.equal(popover.includes('剩余空间'), false);
+});
+
 test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal resume copy, and dynamic Codex catalog + per-model effort UI', async () => {
   const changes = [];
   const clipboardWrites = [];
@@ -5213,7 +5276,7 @@ test('Issue #228 follow-up: custom provider thinking levels match model capabili
       hasApiKey: true,
       models: [
         'ais/gemini-3.8-flash',
-        'gemini-4-neon',
+        'gemini-neon',
         'gemini-3.8-flash-high',
         'gpt-4o',
         'deepseek-v4-flash-vision',
@@ -5255,12 +5318,12 @@ test('Issue #228 follow-up: custom provider thinking levels match model capabili
   assert.equal(ui.collectText(ui.find(tree, 'agy-setting-externalWorkerTarget-effort-badge')).trim(), 'High');
 
   // Gemini 4 Neon keeps High selected and exposes XHigh.
-  ui.find(tree, 'agy-setting-externalWorkerTarget-option-prov-cpa::gemini-4-neon').props.onClick();
-  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'prov-cpa::gemini-4-neon' });
+  ui.find(tree, 'agy-setting-externalWorkerTarget-option-prov-cpa::gemini-neon').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'prov-cpa::gemini-neon' });
   tree = ui.renderSettings();
   pane = ui.find(tree, 'agy-external-effort-pane');
   for (const lvl of ['default', 'low', 'medium', 'high', 'xhigh']) {
-    assert.ok(ui.find(pane, `agy-setting-externalWorkerEffort-${lvl}`), `gemini-4-neon should expose ${lvl}`);
+    assert.ok(ui.find(pane, `agy-setting-externalWorkerEffort-${lvl}`), `gemini-neon should expose ${lvl}`);
   }
   assert.equal(ui.find(pane, 'agy-setting-externalWorkerEffort-none'), null);
 
@@ -5826,16 +5889,18 @@ test('PR #166 autoAllow, PR #172 sidebarRunningGroupKeepUnread, PR #175 betaSide
   ui.find(tree, 'agy-setting-autoAllowTurboOnly').props.onCheckedChange(false);
   assert.deepEqual({ ...changes.at(-1) }, { autoAllowTurboOnly: false });
 
-  // 3. PR #175: betaSidebarTitleTranslate Beta section under Advanced
+  // 3. PR #175 + Issue #807: betaSidebarTitleTranslate shows prompt editor drawer only under AI engine
   ui.find(tree, 'agy-settings-cat-beta').props.onClick();
   tree = ui.renderSettings();
   assert.ok(ui.find(tree, 'agy-setting-row-betaSidebarTitleTranslate'));
   assert.equal(ui.find(tree, 'agy-setting-row-betaSidebarTitleOptions'), null, 'Title translation options hidden when OFF');
   ui.find(tree, 'agy-setting-betaSidebarTitleTranslate').props.onCheckedChange(true);
   tree = ui.renderSettings();
-  assert.ok(ui.find(tree, 'agy-setting-row-betaSidebarTitleOptions'));
-  ui.find(tree, 'agy-beta-title-engine-select-ai').props.onClick();
+  assert.equal(ui.find(tree, 'agy-setting-row-betaSidebarTitleOptions'), null, 'No empty title drawer under non-AI engine');
+  ui.find(tree, 'agy-beta-engine-select-ai').props.onClick();
   assert.deepEqual({ ...changes.at(-1) }, { betaThinkingEngine: 'ai' });
+  tree = ui.renderSettings();
+  assert.ok(ui.find(tree, 'agy-setting-row-betaSidebarTitleOptions'));
 
   // 4. Issue #168: Windows Direct Launcher inside Network Proxy section when platform === 'win32'
   ui.find(tree, 'agy-settings-cat-accounts').props.onClick();
@@ -7122,7 +7187,7 @@ test('Issue #208 CLI source badges/filters/search & includeCliUsage toggle and h
   ui.find(ovTree, 'agy-overview-source-filter-cli').props.onClick();
   ovTree = ui.renderOverview(mixedDash);
   assert.ok(ui.collectText(ovTree).includes('claude-sonnet-4-6'));
-  assert.equal(ui.collectText(ovTree).includes('gemini-4-carbon'), false);
+  assert.equal(ui.collectText(ovTree).includes('gemini-carbon'), false);
 
   // 3. Settings -> Stats & Chat: includeCliUsage toggle
   let settingsTree = ui.renderSettings();
@@ -8748,11 +8813,11 @@ test('pricing and error tables apply fixed height styles to all of their data ro
   const ui = createPanelHarness(null, { language: 'en' }, {
     document: { createElement: () => ({ dataset: {}, remove() {} }), head: { append: item => styles.push(item.textContent) } },
     capabilities: { models: [
-      { modelId: 'gemini-4-neon-high' }, { modelId: 'gemini-4-neon-low' }, { modelId: 'gemini-4-argon' }, { modelId: 'Orchestrator (Neon)' }
+      { modelId: 'gemini-neon-high' }, { modelId: 'gemini-neon-low' }, { modelId: 'gemini-argon' }, { modelId: 'Orchestrator (Neon)' }
     ] }
   });
   const priceTree = ui.renderPricing({ pricing: { rates: [
-    { model: 'gemini-4-argon', input: 1, output: 2 },
+    { model: 'gemini-argon', input: 1, output: 2 },
     { model: 'gemini-3.6-flash', input: 0.5, output: 1 }
   ] } });
   const prices = ui.find(priceTree, 'agy-price-table');
@@ -9689,4 +9754,39 @@ test('accountSupportsModel and rankAutoSwitchCandidates allow paid accounts wher
     }).map(r => r.acct.id),
     ['pro-shared-argon']
   );
+});
+
+test('Issue #833: auto-switch matches orchestrators, ignores disabled models, and falls back to quota for external models', async () => {
+  const { accountSupportsModel, rankAutoSwitchCandidates, resolveModelQuotaGroup } = await import('../lib/account-helpers.mjs');
+  const groups = [
+    { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.9 }] },
+    { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 0.9 }] }
+  ];
+  const account = (id, availableModels, tier = 'Google AI Pro') => ({ id, email: `${id}@example.com`, hasCredential: true, tier: { name: tier }, groups, availableModels });
+  const pro = account('pro', ['gemini-4-neon-high', 'gemini-4-carbon-high', 'gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator', 'claude-opus-5-5-high']);
+  const trial = account('trial', ['gemini-4-hydrogen-high', 'gemini-4-neon-disabled', 'gemini-4-carbon-disabled', 'gemini-pro-orchestrator-neon-disabled', 'claude-opus-5-5-disabled']);
+  const carbonOnly = account('carbon', ['gemini-4-neon-high', 'gemini-4-carbon-high', 'gemini-pro-orchestrator']);
+  const free = account('free', undefined, 'Free');
+
+  for (const model of ['Orchestrator (Neon)', 'Orchestrator (Carbon)', 'Orchestrator']) {
+    assert.equal(resolveModelQuotaGroup(model), 'gemini', model);
+    assert.equal(accountSupportsModel(pro, model, 'gemini'), true, model);
+    assert.equal(accountSupportsModel(trial, model, 'gemini'), false, model);
+    assert.equal(accountSupportsModel(free, model, 'gemini'), false, model);
+  }
+  assert.equal(accountSupportsModel(carbonOnly, 'Orchestrator (Carbon)', 'gemini'), true);
+  assert.equal(accountSupportsModel(carbonOnly, 'Orchestrator (Neon)', 'gemini'), false);
+  for (const model of ['Gemini Neon (High)', 'Gemini 4 Carbon (High)', 'Claude Opus 5.5']) {
+    assert.equal(accountSupportsModel(pro, model), true, model);
+    assert.equal(accountSupportsModel(trial, model), false, model);
+  }
+  assert.equal(accountSupportsModel(trial, 'Gemini Hydrogen (High)', 'gemini'), true);
+  // A list with only disabled models supports none of them.
+  assert.equal(accountSupportsModel(account('none', ['gemini-4-neon-disabled']), 'Gemini Neon (High)', 'gemini'), false);
+
+  const rank = (activeModel, options = {}) => rankAutoSwitchCandidates([{ ...pro, id: 'active' }, pro, trial], 'active', 'gemini', Date.now(), 0.05, { activeModel, ...options }).map(row => row.acct.id);
+  assert.deepEqual(rank('Orchestrator (Neon)'), ['pro']);
+  assert.deepEqual(rank('Orchestrator (Neon)', { autoSwitchQuotaGroup: 'active' }), ['pro']);
+  assert.deepEqual(rank('Gemini Neon (High)'), ['pro']);
+  assert.deepEqual(rank('DeepSeek V4').sort(), ['pro', 'trial']);
 });

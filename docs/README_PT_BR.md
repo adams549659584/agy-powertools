@@ -8,7 +8,7 @@
     <a href="https://github.com/WhiteBr1ck/agy-powertools/releases"><img src="https://img.shields.io/github/v/release/WhiteBr1ck/agy-powertools?label=Release&color=2563eb" height="20" alt="Release" /></a>
     <a href="https://github.com/WhiteBr1ck/agy-powertools/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/WhiteBr1ck/agy-powertools/ci.yml?label=CI" height="20" alt="CI" /></a>
     <a href="../LICENSE"><img src="https://img.shields.io/github/license/WhiteBr1ck/agy-powertools?label=License&color=16a34a" height="20" alt="MIT License" /></a>
-    <img src="https://img.shields.io/badge/Antigravity-2.33--2.41%2B-0f172a" height="20" alt="Antigravity 2.33-2.41+" />
+    <img src="https://img.shields.io/badge/Antigravity-2.33--2.43%2B-0f172a" height="20" alt="Antigravity 2.33-2.43+" />
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22.13-339933" height="20" alt="Node.js >= 22.13" />
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20WSL2-475569" height="20" alt="Platform" />
   </p>
@@ -198,6 +198,13 @@ sh ./install.sh
 
 A reinstalação mantém as configurações salvas e não fecha o Antigravity à força. Reinicie o Antigravity ao concluir sua tarefa; **Powertools** aparecerá na barra lateral esquerda. No macOS, abrir o aplicativo original reinicia automaticamente uma vez com a flag de depuração quando necessário, ou você pode criar um aplicativo de inicialização direta em `~/Applications/Antigravity (Powertools).app` nas Configurações (se fixado no Dock, o app original assinado abre como um ícone separado no Dock devido à correspondência de bundle ID do macOS; remova o inicializador quando quiser em **Configurações -> Sistema** ou movendo-o para o Lixo).
 
+**Se o Antigravity não conseguir se conectar na primeira inicialização e o Powertools não aparecer** (sem TUN nem proxy do sistema): o Antigravity desativa os plugins quando está offline. No Windows, feche o Antigravity por completo e execute isto no PowerShell com a sua porta. Depois, ative o proxy integrado nas configurações de conta e rede do Powertools.
+
+```powershell
+$env:HTTP_PROXY = $env:HTTPS_PROXY = 'http://127.0.0.1:7890'
+Start-Process "$env:LOCALAPPDATA\Programs\antigravity\Antigravity.exe" -ArgumentList '--proxy-server=http://127.0.0.1:7890'
+```
+
 ### Atualizações e desinstalação
 
 - **Atualizações no aplicativo**: Abra **Powertools -> Configurações -> Sobre -> Verificar se há atualizações** e clique em **Instalar atualização**. Os pacotes são verificados com SHA-256 e revertidos automaticamente se a inicialização falhar.
@@ -318,6 +325,179 @@ As extensões abaixo são mantidas e publicadas de forma independente por autore
 
 ## Registro de alterações
 
+### v2.20.28
+
+**Novidades**
+- **plugins** Family Usage adicionado ao diretório de plugins complementares. Ele reúne o uso dos dispositivos de um grupo familiar (PR #925)
+
+**Correções**
+- **accounts** Corrigida a troca automática de conta que não acontecia após a contagem, sem explicação, quando outras conversas estavam em execução. Agora ela informa que está aguardando e troca quando elas terminam
+- **accounts** A troca automática considera a cota de 5 horas, a semanal e o plano, em vez de escolher uma conta com pouca cota semanal só porque a de 5 horas é um pouco maior
+- **proxy** Corrigido um único tempo limite de conexão do proxy que encerrava a tarefa de um subagente. Agora a etapa é repetida automaticamente (#914)
+- **files** Corrigida a janela do editor que às vezes ficava oculta no Windows ao abrir um arquivo no VS Code ou em outro editor (#927, PR #932)
+- **wsl** Corrigida a opção de abrir a pasta de um arquivo, que no WSL sempre abria Documentos (#929)
+- **macos** Corrigidas as reinicializações automáticas no macOS e no Linux que às vezes fechavam uma janela recém-aberta (#934)
+
+### v2.20.27
+
+**Correções**
+- **update** Corrigidas as atualizações no aplicativo que falhavam no Windows e voltavam à versão antiga quando outro programa usa a pasta do plugin. Se a atualização para esta versão também falhar, instale-a manualmente uma vez (#910)
+- **accounts** Corrigida a troca automática de conta que às vezes não ocorria quando a mensagem de cota esgotada não está em inglês
+- **subagents** Corrigido o tamanho de contexto pequeno demais do Kimi K3, GLM-5.4, MiniMax M4 e Qwen4, que também podia compactar a conversa cedo demais (#912)
+- **subagents** Corrigida a lista de modelos de subagentes de um plugin complementar que não carregava quando ele demora a iniciar (#909)
+
+### v2.20.26
+
+**Novidades**
+- **plugins** Adicionado o Token Stats, que detalha o uso de tokens, à lista de plugins complementares (PR #895)
+
+**Correções**
+- **overview** Corrigida uma área invisível, mas clicável, que ficava à direita após recolher a visão geral fixada com o atalho ou o botão (PR #889)
+- **overview** Corrigida a troca constante de posição dos cartões ao usar um plugin complementar que também adiciona cartões à visão geral (PR #887)
+- **quota** Corrigida a estimativa da cota semanal que podia permanecer em `-` após o uso em outro dispositivo (#896)
+- **wsl** Corrigido o desaparecimento repetido do contexto e da velocidade na janela do Windows quando outro computador se conecta ao WSL por SSH, ou quando a versão Linux do Antigravity é executada no WSL (#897)
+- **files** O motivo é informado quando um arquivo do Office fora da pasta do projeto atual não pode ser pré-visualizado (#829)
+
+<details>
+<summary>v2.20.25 / v2.20.0</summary>
+
+### v2.20.25
+
+**Correções**
+- **subagents** Correção dos subagentes concluídos que continuavam esperando, ou esgotavam o tempo e perdiam o resultado, porque um programa iniciado por eles ainda estava em execução
+- **sidebar** Correção da alteração do número de conversas por projeto na barra lateral, que não tinha efeito no Antigravity 2.43 e posteriores (PR #880)
+
+### v2.20.24
+
+**Correções**
+- **quota** Correção das estimativas de cota que ainda podiam ficar muito altas após o início de um novo ciclo ou a restauração da cota no meio do ciclo (#885)
+- **updates** Correção do download de atualizações por proxy em algumas versões do Node.js. Se a atualização para esta versão ainda falhar, desative o proxy e tente novamente, ou instale manualmente (#886)
+- **proxy** Correção da conexão por proxy com endereços HTTPS informados como endereço IP (#874, PR #876)
+- **subagents** Correção dos subagentes do Codex que exibiam o uso total de uma execução como uso do contexto, podendo mostrar 100% por engano (#871)
+
+### v2.20.23
+
+**Correções**
+- **quota** Correção das estimativas de cota muito altas ou exibidas como `-` depois que a cota é restaurada no meio do ciclo, como na redefinição de Natal (#862, #865)
+- **quota** Correção das estimativas altas demais quando a cota é descontada com alguns minutos de atraso e era confundida com uso em outro dispositivo (#857)
+- **compatibility** Correção do plugin que não aparecia e informava uma incompatibilidade falsa ao iniciar em computadores mais lentos (#858)
+- **fonts** Correção de um possível travamento ao arrastar a barra de rolagem da lista de fontes (#838)
+- **remote-control** Redução dos travamentos ao carregar mensagens antigas em conversas de outros dispositivos (#845)
+- **progress** Correção da lista de tarefas antiga e inacabada que continuava visível após o fim das respostas seguintes (#864)
+- **sync** Redução do tráfego da pasta de sincronização; históricos grandes são sincronizados com menos frequência (#850)
+
+### v2.20.22
+
+**Correções**
+- **fonts** Correção do travamento do aplicativo ao abrir a lista de fontes quando há muitas fontes instaladas (#838, PR #848)
+- **remote-control** Correção das conversas de outros dispositivos que ficavam carregando e das mensagens antigas que muitas vezes não carregavam (#845, PR #849)
+
+### v2.20.21
+
+**Correções**
+- **accounts** Corrige a troca automática de conta que não era acionada quando a cota acabava, mas um pequeno saldo ainda era exibido. Agora são encontradas contas candidatas para Orchestrator (Neon / Carbon) e modelos de provedores personalizados, e contas sem o modelo atual são ignoradas (#833)
+- **auto-allow** Corrige a permissão automática de solicitações que não funcionava quando o Antigravity usa a própria interface em outro idioma que não o inglês (#840)
+- **providers** Corrige a rejeição de solicitações ao CommandCode por falta do identificador de sessão (#839)
+- **updates** Adia as atualizações automáticas enquanto houver subagentes externos em execução, para não interromper o trabalho deles (PR #844)
+- **install** Corrige falhas de instalação e atualização quando `.gemini` está em uma unidade exFAT (#843)
+- **git** Corrige branches com o mesmo nome de uma tag, que apareciam de forma errada na lista da caixa de entrada e não podiam ser selecionados (PR #834)
+
+### v2.20.20
+
+**Correções**
+- **prompt-enhance** O aprimoramento de prompts não remove mais referências `@arquivo` nem comandos de barra. Perguntas continuam sendo perguntas e não viram pedidos de alteração de código
+- **overview** Correção do painel de visão geral que sumia ao mover a janela entre telas com escalas diferentes (PR #832)
+- **proxy** Correção de proxies somente com senha, que perdiam a senha e não conectavam após reiniciar pelo aplicativo (PR #827)
+- **subagents** Correção da reativação da conversa original quando outra conversa já havia assumido a espera por um subagente externo (#828)
+
+### v2.20.19
+
+**Correções**
+- **translate** Correção da retradução completa dos blocos de raciocínio após o término. Os parágrafos já traduzidos são mantidos e apenas os que faltam são traduzidos (#822)
+- **remote-control** Correção da ausência de contexto, velocidade e uso em conversas longas do Remote Control. Em conversas extremamente longas, eles ainda podem não aparecer (PR #810)
+
+### v2.20.18
+
+**Correções**
+- **compat** Adaptação à nova estrutura de linhas de configuração do Antigravity 2.43.0, corrigindo o bloqueio de compatibilidade que impedia o carregamento do plugin após a atualização (#817, #819, PR #812)
+- **i18n** Suporte à interface multilíngue oficial do Antigravity 2.42+ / 2.43.0 para estilos de grupos na barra lateral, menu de contexto, cópia apenas da resposta final, detecção de estado em tempo real e rótulos de duração em turco (PR #821)
+
+### v2.20.17
+
+**Correções**
+- **overview** Mantém estável a janela semanal ativa durante a atualização de cota para evitar que a página Visão geral pisque entre o uso de hoje e o da semana inteira
+
+### v2.20.16
+
+**Novidades**
+- **plugins** Adicionados Project Style (gradientes, ícones e selos por projeto, PR #791) e Command Hang Guard (limita o tempo de notificação de comandos em segundo plano para evitar travamentos silenciosos, PR #808) ao diretório de extensões da comunidade
+
+**Correções**
+- **settings** Mecanismo de tradução e idioma de destino unificados no topo da seção Tradução, removendo seletores duplicados dos três subpainéis e ocultando o painel vazio de títulos fora do modo IA (#807)
+- **quota** Corrigido o cálculo do início do ciclo semanal de cota quando o horário de reinício oscila levemente dentro do mesmo ciclo
+- **accounts** Suporte ao formato unificado de tokens de login do Antigravity 2.40 para troca de contas e leitura de cota em Remote-SSH (#655)
+- **sidebar** Suprimidos estados de execução residuais de conversas encerradas e subagentes parados para evitar que animações e selos da barra lateral fiquem presos (PR #792)
+- **sidebar** Reaplicação automática do limite de conversas visíveis por projeto quando a barra lateral monta após a inicialização (#800, PR #804)
+- **providers** Aumentado o limite de tamanho da chave de API de provedores personalizados de 512 para 8192 caracteres, com aviso ao ignorar registros inválidos (#801, PR #802)
+- **intent** Aumentado o orçamento de tokens de saída para modelos de raciocínio Gemini na previsão de entrada, evitando sugestões vazias (#795, PR #796)
+- **macos** Detecção de pacotes Antigravity.app renomeados ou reempacotados pelo identificador do aplicativo em vez de apenas pelo nome do arquivo (PR #786)
+
+### v2.20.15
+
+**Correções**
+- **codex** Corrigida a exibição de `(+0 -0)` nas edições de arquivos do subagente Codex recuperando a contagem real de linhas e o diff dos registros locais da sessão, exibindo o tipo de operação quando a contagem não estiver disponível
+
+### v2.20.14
+
+**Novidades**
+- **remote-control** Telemetria em tempo real para conversas Remote Control (`rc~`) em janela única sem configurar SSH: anel de contexto, velocidade, TTFT, detalhes de turno, progresso e estatísticas de subagentes (#777)
+- **subagents** Exibir subagentes externos ativos ou aguardando resposta na barra superior de linha única do campo de entrada, com clique direto para a saída ao vivo e integração ao feixe luminoso (#772, #778)
+- **context** Adicionada a opção 400K na configuração Alvo de contexto e no seletor por conversa (#780)
+- **providers** Enviar cabeçalhos de sessão isolados nas requisições do OpenCode Go para evitar bloqueios de limite do provedor (#527, #783)
+
+**Correções**
+- **remote-control** Corrigido o comportamento do feixe lateral, feixe do campo de entrada, prévia ao passar o cursor, pré-carregamento, ramificação e rascunhos em IDs Remote Control (`rc~`) com til (PR #776)
+- **sidebar** Otimizado o custo de renderização e o cache de estado do feixe lateral e do grupo de monitoramento para reduzir significativamente o uso de CPU e GPU (#785)
+- **install** Permitir instalação e atualização no Windows quando o perfil do usuário é uma junção de diretório apontando para uma pasta real não ASCII (#779)
+- **wsl** Corrigida a detecção da porta de depuração no WSL2 quando o nome de usuário do Windows contém caracteres não ASCII (PR #781)
+- **i18n** Corrigidas as traduções estáticas de "Message from parent agent" em todos os 13 idiomas (#784)
+
+### v2.20.13
+
+**Correções**
+- **models** Unificados os nomes antigos "Gemini 4 X" e atuais "Gemini X" em um único modelo no Resumo, Solicitações, Preços e filtros (#771, PR #775)
+
+### v2.20.12
+
+**Novidades**
+- **sidebar** Adicionada opção de diálogo de confirmação antes de arquivar conversas ou projetos (desativada por padrão, com foco inicial em Cancelar) (PR #768)
+- **plugins** Adicionado Delete Guard (proteção em duas camadas contra exclusão acidental no modo Turbo, atualmente Windows x64) ao diretório de extensões da comunidade (PR #773)
+
+**Correções**
+- **pricing** Suporte ao novo formato de tabela da página de preços do Google AI Studio para corrigir a atualização de preços oficiais na versão Stable (PR #765)
+- **webdav** Corrigido o salvamento de senhas WebDAV no WSL para usar corretamente o Gerenciador de Credenciais do Windows (#767, PR #769)
+
+### v2.20.11
+
+**Correções**
+- **pricing** Suporte a nomes de exibição Gemini sem "4" do Antigravity 2.42.0 e preço-base oficial integrado para Gemini Helium, corrigindo custos vazios e cálculos de cota travados (#763, PR #762)
+- **routing** Reconhecimento dos nomes Gemini sem "4" junto aos modelos de resposta correspondentes sem falsos alertas de família cruzada (#761, PR #762)
+- **accounts** Aplicação da mesma correspondência às travas de contas gratuitas e verificação de modelos suportados (PR #762)
+- **hooks** Desativação automática do hook de despertar quando os subagentes externos estão desativados, evitando abrir processos Node extras em chamadas MCP comuns (#757)
+- **i18n** Compatibilidade com os rótulos oficiais multilíngues de tempo de trabalho e ocultação do subtítulo do computador local na barra lateral do Antigravity 2.42.0
+
+### v2.20.10
+
+**Novidades**
+- **sidebar** Adicionada opção (desativada por padrão) para ocultar o sufixo "This computer" nos projetos e conversas locais da barra lateral esquerda, ampliando o espaço para os títulos (PR #755)
+- **plugins** Adicionado o Auto Skill (registro de aprendizados e gestão progressiva de Skills) ao diretório de extensões complementares da comunidade (PR #727)
+
+**Correções**
+- **linux** Suporte à renomeação do executável e do atalho no Linux para `antigravity-app` no Antigravity 2.42.0, mantendo a detecção e a recuperação de inicialização (#747, PR #754)
+- **preview** Corrigida falha na pré-visualização de documentos Office quando atributos entre aspas contêm o caractere `>` sem escape (PR #730)
+- **wsl** Corrigida a leitura de montagens de unidade no WSL quando não há delimitador de opções após a raiz da unidade (PR #737)
+- **update** Corrigida a comparação de versões que tratava strings inválidas como ordenação válida (PR #736)
+
 ### v2.20.9
 
 **Novos recursos**
@@ -361,9 +541,6 @@ As extensões abaixo são mantidas e publicadas de forma independente por autore
 - **native** Compatibilidade com Antigravity 2.41.0 e 2.41.1, corrigindo falhas nas dicas flutuantes e na lista de conversas da barra lateral que impediam a interface do plugin de carregar (#648, #660, PR #651, PR #653)
 - **stability** Interrompe a reinjeção repetida do script de interface após um erro de compatibilidade, evitando crescimento contínuo de memória e travamentos do cliente (#661, PR #662)
 - **perf** Pausa a borda luminosa do campo de entrada quando recolhido, fora da tela ou sem foco, e respeita a taxa de quadros configurada para reduzir o uso de GPU (#625)
-
-<details>
-<summary>v2.20.6 / v2.20.0</summary>
 
 ### v2.20.6
 

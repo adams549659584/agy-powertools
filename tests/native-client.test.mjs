@@ -1236,6 +1236,537 @@ test('Issue #671: refreshSidebarList falls back to localized/aside sidebar selec
   adapter.dispose();
 });
 
+test('Issue #800: sidebarProjectLimit re-applies on same value and retries with backoff when sidebar mounts after startup',async t=>{
+  const { JSDOM }=await import('jsdom');
+  const nativeClientCode=readFileSync(new URL('../lib/native-client.js',import.meta.url),'utf8');
+  const nativeFlat=args=>{
+    const out=[];
+    for(const g of args.groups){
+      out.push({type:'header',id:`header-${g.id}`,label:g.label});
+      const collapsed=args.onlyShowFirstFewConvos?.[g.id]??true;
+      const slice=collapsed?g.items.slice(0,6):g.items;
+      for(const it of slice)out.push({type:'row',id:it.cascadeId,cascadeId:it.cascadeId,isIndented:true,groupId:g.id});
+    }
+    return out;
+  };
+  const createHarness=()=>{
+    const { window }=new JSDOM('<div id="app"></div>');
+    t.after(()=>window.close());
+    const { document }=window;
+    let timerId=1;
+    const timers=new Map();
+    const clearedIds=[];
+    const context=vm.createContext({
+      document,
+      setTimeout(fn,ms){const id=timerId++;timers.set(id,{fn,ms});return id;},
+      clearTimeout(id){clearedIds.push(id);timers.delete(id);},
+      __agyNativeBindings:{names:{resolve:'sjc',segment:'Yyc',menu:'lHc',sidebarItems:'VWc'}},
+      VWc:nativeFlat
+    });
+    vm.runInContext(nativeClientCode,context);
+    let sidebarState={onlyShowFirstFewConvos:{p1:false},otherFlag:true};
+    let dispatchCount=0;
+    const mountSidebar=()=>{
+      const aside=document.createElement('aside');
+      aside.setAttribute('role','navigation');
+      aside.setAttribute('aria-label','Sidebar');
+      const listFiber={
+        memoizedState:{
+          memoizedState:sidebarState,
+          queue:{
+            dispatch(updater){
+              dispatchCount++;
+              sidebarState=typeof updater==='function'?updater(sidebarState):updater;
+              listFiber.memoizedState.memoizedState=sidebarState;
+            }
+          }
+        }
+      };
+      aside['__reactFiber$sb']=listFiber;
+      document.getElementById('app').appendChild(aside);
+    };
+    const groups=[{id:'p1',label:'Proj1',items:Array.from({length:5},(_,i)=>({cascadeId:`c${i}`}))}];
+    const call=()=>context.VWc({groups,groupBy:'project',onlyShowFirstFewConvos:{}});
+    return{
+      adapter:context.__agyNativeAdapter,
+      timers,
+      clearedIds,
+      mountSidebar,
+      call,
+      get dispatchCount(){return dispatchCount;},
+      get sidebarState(){return sidebarState;}
+    };
+  };
+
+  // Scenario 1: same-value setSidebarProjectLimit(1) re-applies immediately once sidebar mounts
+  const h1=createHarness();
+  h1.adapter.setEnabled(true);
+  h1.adapter.setSidebarProjectLimit(1);
+  assert.equal(h1.dispatchCount,0);
+  assert.equal(h1.timers.size,1);
+  h1.mountSidebar();
+  h1.adapter.setSidebarProjectLimit(1);
+  assert.equal(h1.dispatchCount,1);
+  assert.equal(h1.timers.size,0);
+  assert.equal(h1.call().filter(x=>x.type==='row').length,1);
+  assert.deepEqual(JSON.parse(JSON.stringify(h1.sidebarState)),{onlyShowFirstFewConvos:{p1:false},otherFlag:true});
+  h1.adapter.dispose();
+
+  // Scenario 2: backoff retry automatically refreshes after delayed mount and stops; dispose clears pending timers
+  const h2=createHarness();
+  h2.adapter.setEnabled(true);
+  h2.adapter.setSidebarProjectLimit(1);
+  assert.equal(h2.dispatchCount,0);
+  assert.equal(h2.timers.size,1);
+  // First retry runs before sidebar mounts -> schedules next backoff timer
+  const [firstId,firstTimer]=[...h2.timers.entries()][0];
+  h2.timers.delete(firstId);
+  firstTimer.fn();
+  assert.equal(h2.dispatchCount,0);
+  assert.equal(h2.timers.size,1);
+  // Sidebar mounts before second retry -> dispatches once, preserves manual expand state, stops retrying
+  h2.mountSidebar();
+  const [secondId,secondTimer]=[...h2.timers.entries()][0];
+  h2.timers.delete(secondId);
+  secondTimer.fn();
+  assert.equal(h2.dispatchCount,1);
+  assert.equal(h2.timers.size,0);
+  assert.deepEqual(JSON.parse(JSON.stringify(h2.sidebarState)),{onlyShowFirstFewConvos:{p1:false},otherFlag:true});
+  h2.adapter.dispose();
+
+  // Scenario 3: dispose clears pending un-fired retry timer
+  const h3=createHarness();
+  h3.adapter.setEnabled(true);
+  h3.adapter.setSidebarProjectLimit(2);
+  assert.equal(h3.timers.size,1);
+  const [pendingId]=[...h3.timers.keys()];
+  h3.adapter.dispose();
+  assert.equal(h3.timers.size,0);
+  assert.ok(h3.clearedIds.includes(pendingId));
+});
+
+function createSidebarExternalStore(initialValue, { onNotify } = {}) {
+  let current = initialValue;
+  let snapshotFn = () => current;
+  let setValueCalls = 0;
+  let notifyCount = 0;
+  const updates = [];
+  const persisted = [];
+  const store = {
+    subscribe() { return () => {}; },
+    get getSnapshot() { return snapshotFn; },
+    setValue(updater) {
+      setValueCalls++;
+      const prev = current;
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      if (Object.is(next, prev)) return;
+      current = next;
+      snapshotFn = () => current;
+      notifyCount++;
+      updates.push({ prev, next, snapshotFn });
+      persisted.push(JSON.parse(JSON.stringify(next)));
+      onNotify?.(next, snapshotFn);
+    }
+  };
+  return {
+    store,
+    get value() { return current; },
+    set value(next) { current = next; snapshotFn = () => current; },
+    get setValueCalls() { return setValueCalls; },
+    get notifyCount() { return notifyCount; },
+    updates,
+    persisted
+  };
+}
+
+test('Antigravity 2.43+ useSyncExternalStore refreshes sidebar, resets expanded cache, and handles pre-commit consecutive updates', async t => {
+  const { JSDOM } = await import('jsdom');
+  const { window } = new JSDOM('<aside role="navigation" aria-label="Sidebar"><div data-testid="sidebar-navigation-items"></div></aside>');
+  t.after(() => window.close());
+  const { document } = window;
+  const sidebarNode = document.querySelector('aside');
+
+  const nativeFlat = args => {
+    const out = [];
+    for (const g of args.groups) {
+      out.push({ type: 'header', id: `header-${g.id}`, label: g.label });
+      const collapsed = args.onlyShowFirstFewConvos?.[g.id] ?? true;
+      const slice = collapsed ? g.items.slice(0, 6) : g.items;
+      for (const it of slice) out.push({ type: 'row', id: it.cascadeId, cascadeId: it.cascadeId, isIndented: true, groupId: g.id });
+      if (g.items.length > 6) out.push({ type: 'show-more', id: `show-more-${g.id}`, label: collapsed ? `See all (${g.items.length})` : 'See less', groupId: g.id, isIndented: true });
+    }
+    return out;
+  };
+
+  let unrelatedCalls = 0;
+  let disabledCalls = 0;
+  let falsyEnabledCalls = 0;
+  let autoCommit = true;
+
+  const hSync = { memoizedState: null, queue: null, next: null };
+  const zra = createSidebarExternalStore(
+    { onlyShowFirstFewConvos: { p1: false }, otherFlag: true },
+    {
+      onNotify(next, snapFn) {
+        if (!autoCommit) return;
+        hSync.memoizedState = next;
+        hSync.queue = { value: next, getSnapshot: snapFn };
+      }
+    }
+  );
+  hSync.memoizedState = zra.value;
+  hSync.queue = { value: zra.value, getSnapshot: zra.store.getSnapshot };
+
+  const unrelatedStore = {
+    subscribe() { return () => {}; },
+    getSnapshot: () => ['p1'],
+    setValue() { unrelatedCalls++; }
+  };
+  const disabledStore = {
+    subscribe() { return () => {}; },
+    getSnapshot: () => ({ onlyShowFirstFewConvos: {} }),
+    setValue() { disabledCalls++; }
+  };
+  const falsyEnabledStore = {
+    subscribe() { return () => {}; },
+    getSnapshot: () => ({ onlyShowFirstFewConvos: {} }),
+    setValue() { falsyEnabledCalls++; }
+  };
+
+  // Mimic Antigravity 2.43+ Ak hook chain on the same Fiber:
+  // unrelated Ak store -> disabled Yra stores -> sidebar_section_display store -> useLayoutEffect -> useSyncExternalStore (no dispatch)
+  sidebarNode['__reactFiber$sb'] = {
+    memoizedState: {
+      memoizedState: { enabled: true, key: 'projectsOrder', store: unrelatedStore },
+      next: {
+        memoizedState: { enabled: false, key: 'sidebar_section_display', store: disabledStore },
+        next: {
+          memoizedState: { enabled: 0, key: 'sidebar_section_display', store: falsyEnabledStore },
+          next: {
+            memoizedState: { enabled: true, key: 'sidebar_section_display', store: zra.store },
+            next: {
+              memoizedState: { tag: 4, create() {} },
+              next: hSync
+            }
+          }
+        }
+      }
+    }
+  };
+
+  const context = vm.createContext({
+    document,
+    __agyNativeBindings: { names: { resolve: 'sjc', segment: 'Yyc', menu: 'lHc', sidebarItems: 'VWc' } },
+    VWc: nativeFlat
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+  const groups = [{ id: 'p1', label: 'Proj1', items: Array.from({ length: 8 }, (_, i) => ({ cascadeId: `c${i}` })) }];
+  const renderSidebar = () => context.VWc({ groups, groupBy: 'project', onlyShowFirstFewConvos: zra.value.onlyShowFirstFewConvos });
+
+  // 1. Initial hydration (resetExpanded === false): emits a fresh reference, notifies once, preserves manual expand state
+  const initSnapFn = zra.store.getSnapshot;
+  adapter.setEnabled(true);
+  adapter.setSidebarProjectLimit(5);
+  assert.equal(zra.setValueCalls, 1);
+  assert.equal(zra.notifyCount, 1);
+  assert.notEqual(zra.updates.at(-1).next, zra.updates.at(-1).prev);
+  assert.notEqual(zra.store.getSnapshot, initSnapFn);
+  assert.deepEqual(JSON.parse(JSON.stringify(zra.value)), { onlyShowFirstFewConvos: { p1: false }, otherFlag: true });
+  assert.equal(renderSidebar().filter(x => x.type === 'row').length, 8);
+  assert.equal(unrelatedCalls, 0);
+  assert.equal(disabledCalls, 0);
+  assert.equal(falsyEnabledCalls, 0);
+
+  // 2. User changes to concrete limit (5 -> 2): resets onlyShowFirstFewConvos to {}, persists, and collapses immediately
+  adapter.setSidebarProjectLimit(2);
+  assert.equal(zra.setValueCalls, 2);
+  assert.equal(zra.notifyCount, 2);
+  assert.notEqual(zra.updates.at(-1).next, zra.updates.at(-1).prev);
+  assert.deepEqual(JSON.parse(JSON.stringify(zra.value)), { onlyShowFirstFewConvos: {}, otherFlag: true });
+  assert.deepEqual(zra.persisted.at(-1), { onlyShowFirstFewConvos: {}, otherFlag: true });
+  let items = renderSidebar();
+  assert.equal(items.filter(x => x.type === 'row').length, 2);
+  assert.equal(items.at(-1).label, 'See all (8)');
+
+  // 3. Changing concrete limit when onlyShowFirstFewConvos is ALREADY {} (2 -> 3) still emits a fresh reference and re-renders
+  assert.deepEqual(JSON.parse(JSON.stringify(zra.value.onlyShowFirstFewConvos)), {});
+  adapter.setSidebarProjectLimit(3);
+  assert.equal(zra.setValueCalls, 3);
+  assert.equal(zra.notifyCount, 3);
+  assert.notEqual(zra.updates.at(-1).next, zra.updates.at(-1).prev);
+  assert.deepEqual(JSON.parse(JSON.stringify(zra.value)), { onlyShowFirstFewConvos: {}, otherFlag: true });
+  items = renderSidebar();
+  assert.equal(items.filter(x => x.type === 'row').length, 3);
+  assert.equal(items.at(-1).label, 'See all (8)');
+
+  // 4. All remaining resetExpanded === false paths (-1, setEnabled(false), setEnabled(true)) emit next !== prev and increment notifyCount
+  zra.value = { onlyShowFirstFewConvos: { p1: false }, otherFlag: true };
+  hSync.memoizedState = zra.value;
+  hSync.queue = { value: zra.value, getSnapshot: zra.store.getSnapshot };
+
+  adapter.setSidebarProjectLimit(-1);
+  assert.equal(zra.setValueCalls, 4);
+  assert.equal(zra.notifyCount, 4);
+  assert.notEqual(zra.updates.at(-1).next, zra.updates.at(-1).prev);
+  assert.deepEqual(JSON.parse(JSON.stringify(zra.value)), { onlyShowFirstFewConvos: { p1: false }, otherFlag: true });
+  items = renderSidebar();
+  assert.equal(items.filter(x => x.type === 'row').length, 8);
+  assert.equal(items.some(x => x.type === 'show-more'), false);
+
+  adapter.setEnabled(false);
+  assert.equal(zra.setValueCalls, 5);
+  assert.equal(zra.notifyCount, 5);
+  assert.notEqual(zra.updates.at(-1).next, zra.updates.at(-1).prev);
+  assert.deepEqual(JSON.parse(JSON.stringify(zra.value)), { onlyShowFirstFewConvos: { p1: false }, otherFlag: true });
+
+  adapter.setEnabled(true);
+  assert.equal(zra.setValueCalls, 6);
+  assert.equal(zra.notifyCount, 6);
+  assert.notEqual(zra.updates.at(-1).next, zra.updates.at(-1).prev);
+  assert.deepEqual(JSON.parse(JSON.stringify(zra.value)), { onlyShowFirstFewConvos: { p1: false }, otherFlag: true });
+
+  // 5. Switching back to default (0) resets expanded groups and restores native VWc
+  adapter.setSidebarProjectLimit(0);
+  assert.equal(zra.setValueCalls, 7);
+  assert.equal(zra.notifyCount, 7);
+  assert.notEqual(zra.updates.at(-1).next, zra.updates.at(-1).prev);
+  assert.deepEqual(JSON.parse(JSON.stringify(zra.value)), { onlyShowFirstFewConvos: {}, otherFlag: true });
+  assert.equal(context.VWc, nativeFlat);
+
+  // 6. Consecutive synchronous limit changes before React commits (hSync.queue.getSnapshot stays stale while store.getSnapshot rotates)
+  autoCommit = false;
+  const staleSyncSnapshotFn = hSync.queue.getSnapshot;
+  const callsBeforeBurst = zra.setValueCalls;
+  const notifiesBeforeBurst = zra.notifyCount;
+  adapter.setSidebarProjectLimit(2);
+  adapter.setSidebarProjectLimit(3);
+  assert.equal(hSync.queue.getSnapshot, staleSyncSnapshotFn);
+  assert.notEqual(zra.store.getSnapshot, staleSyncSnapshotFn);
+  assert.equal(zra.setValueCalls, callsBeforeBurst + 2);
+  assert.equal(zra.notifyCount, notifiesBeforeBurst + 2);
+  assert.notEqual(zra.updates.at(-2).next, zra.updates.at(-2).prev);
+  assert.notEqual(zra.updates.at(-1).next, zra.updates.at(-1).prev);
+  items = renderSidebar();
+  assert.equal(items.filter(x => x.type === 'row').length, 3);
+  assert.equal(items.at(-1).label, 'See all (8)');
+
+  assert.equal(unrelatedCalls, 0);
+  assert.equal(disabledCalls, 0);
+  assert.equal(falsyEnabledCalls, 0);
+  adapter.dispose();
+});
+
+test('Antigravity 2.43+ useSyncExternalStore retries with backoff when sidebar mounts after startup (#800)', async t => {
+  const { JSDOM } = await import('jsdom');
+  const { window } = new JSDOM('<div id="app"></div>');
+  t.after(() => window.close());
+  const { document } = window;
+  let timerId = 1;
+  const timers = new Map();
+  const context = vm.createContext({
+    document,
+    setTimeout(fn, ms) { const id = timerId++; timers.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    __agyNativeBindings: { names: { resolve: 'sjc', segment: 'Yyc', menu: 'lHc', sidebarItems: 'VWc' } },
+    VWc: args => args.groups
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+
+  const hSync = { memoizedState: null, queue: null, next: null };
+  const zra = createSidebarExternalStore(
+    { onlyShowFirstFewConvos: { p1: false }, otherFlag: true },
+    {
+      onNotify(next, snapFn) {
+        hSync.memoizedState = next;
+        hSync.queue = { value: next, getSnapshot: snapFn };
+      }
+    }
+  );
+  hSync.memoizedState = zra.value;
+  hSync.queue = { value: zra.value, getSnapshot: zra.store.getSnapshot };
+
+  adapter.setEnabled(true);
+  adapter.setSidebarProjectLimit(3);
+  assert.equal(zra.setValueCalls, 0);
+  assert.equal(zra.notifyCount, 0);
+  assert.equal(timers.size, 1);
+
+  // Mount the 2.43+ useSyncExternalStore sidebar and fire the scheduled backoff timer
+  const aside = document.createElement('aside');
+  aside.setAttribute('role', 'navigation');
+  aside.setAttribute('aria-label', 'Sidebar');
+  aside['__reactFiber$sb'] = {
+    memoizedState: {
+      memoizedState: { enabled: true, key: 'sidebar_section_display', store: zra.store },
+      next: hSync
+    }
+  };
+  document.getElementById('app').appendChild(aside);
+
+  const [retryId, retryTimer] = [...timers.entries()][0];
+  timers.delete(retryId);
+  retryTimer.fn();
+
+  assert.equal(zra.setValueCalls, 1);
+  assert.equal(zra.notifyCount, 1);
+  assert.notEqual(zra.updates.at(-1).next, zra.updates.at(-1).prev);
+  assert.equal(timers.size, 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(zra.value)), { onlyShowFirstFewConvos: { p1: false }, otherFlag: true });
+  adapter.dispose();
+});
+
+test('Antigravity 2.43+ external store refresh enforces guards, error isolation, hook order, fallback state, and legacy/clock precedence', () => {
+  const nativeClientCode = readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8');
+  const now = 1_798_047_904_212;
+  const createCtx = fiber => {
+    const context = vm.createContext({
+      Date: { now: () => now },
+      document: { querySelector: () => (fiber ? { __reactFiber$sb: fiber } : null) },
+      __agyNativeBindings: { names: { sidebarItems: 'VWc' } },
+      VWc: args => args
+    });
+    vm.runInContext(nativeClientCode, context);
+    return context.__agyNativeAdapter;
+  };
+
+  // 1. Missing target hook (onlyShowFirstFewConvos absent on Fiber) must never trigger store.setValue
+  const orphanZra = createSidebarExternalStore({ onlyShowFirstFewConvos: { p1: false } });
+  const orphanAdapter = createCtx({
+    memoizedState: {
+      memoizedState: { enabled: true, key: 'sidebar_section_display', store: orphanZra.store },
+      next: { memoizedState: { unrelated: true }, next: null }
+    }
+  });
+  orphanAdapter.setSidebarProjectLimit(2);
+  assert.equal(orphanZra.setValueCalls, 0);
+  assert.equal(orphanZra.notifyCount, 0);
+  orphanAdapter.dispose();
+
+  // 2. Omitted `enabled` field is accepted, falsy `enabled` values are excluded, reversed hook order works, and throwing getSnapshot is skipped
+  const reversedZra = createSidebarExternalStore({ onlyShowFirstFewConvos: { p1: false }, keepMe: 1 });
+  let skippedDisabledCalls = 0;
+  let throwingSnapCalls = 0;
+  const disabledHooks = [false, 0, '', null, undefined].reduceRight(
+    (next, enabled) => ({
+      memoizedState: {
+        enabled,
+        store: {
+          getSnapshot: () => ({ onlyShowFirstFewConvos: {} }),
+          setValue() { skippedDisabledCalls++; }
+        }
+      },
+      next
+    }),
+    {
+      memoizedState: {
+        enabled: true,
+        store: {
+          getSnapshot() { throw new Error('snapshot boom'); },
+          setValue() { throwingSnapCalls++; }
+        }
+      },
+      next: {
+        // Omitted `enabled` field on a valid store wrapper after the target hook
+        memoizedState: { store: reversedZra.store },
+        next: null
+      }
+    }
+  );
+  const reversedAdapter = createCtx({
+    memoizedState: {
+      memoizedState: reversedZra.value,
+      queue: { value: reversedZra.value, getSnapshot: reversedZra.store.getSnapshot },
+      next: disabledHooks
+    }
+  });
+  reversedAdapter.setSidebarProjectLimit(2);
+  assert.equal(skippedDisabledCalls, 0);
+  assert.equal(throwingSnapCalls, 0);
+  assert.equal(reversedZra.setValueCalls, 1);
+  assert.equal(reversedZra.notifyCount, 1);
+  assert.notEqual(reversedZra.updates.at(-1).next, reversedZra.updates.at(-1).prev);
+  assert.deepEqual(JSON.parse(JSON.stringify(reversedZra.value)), { onlyShowFirstFewConvos: { p1: false }, keepMe: 1 });
+  reversedAdapter.dispose();
+
+  // 3. Throwing setValue on one Fiber does not throw uncaught and allows traversal to succeed on a child Fiber
+  let badSetCalls = 0;
+  const childZra = createSidebarExternalStore({ onlyShowFirstFewConvos: { p1: false } });
+  const badFiber = {
+    memoizedState: {
+      memoizedState: {
+        enabled: true,
+        store: {
+          getSnapshot: () => ({ onlyShowFirstFewConvos: {} }),
+          setValue() { badSetCalls++; throw new Error('setValue boom'); }
+        }
+      },
+      next: { memoizedState: { onlyShowFirstFewConvos: {} }, queue: { value: {} }, next: null }
+    },
+    child: {
+      memoizedState: {
+        memoizedState: { enabled: true, store: childZra.store },
+        next: { memoizedState: childZra.value, queue: { value: childZra.value, getSnapshot: childZra.store.getSnapshot }, next: null }
+      }
+    }
+  };
+  const fallbackAdapter = createCtx(badFiber);
+  fallbackAdapter.setSidebarProjectLimit(2);
+  assert.equal(badSetCalls, 1);
+  assert.equal(childZra.setValueCalls, 1);
+  assert.equal(childZra.notifyCount, 1);
+  assert.notEqual(childZra.updates.at(-1).next, childZra.updates.at(-1).prev);
+  fallbackAdapter.dispose();
+
+  // 4. Malformed prev values (null, array, primitive) safely fall back to { onlyShowFirstFewConvos: {} }
+  for (const malformedPrev of [null, undefined, ['bad'], 'bad']) {
+    let internalVal = malformedPrev;
+    let calls = 0;
+    let notifies = 0;
+    const store = {
+      getSnapshot: () => ({ onlyShowFirstFewConvos: {} }),
+      setValue(updater) {
+        calls++;
+        const prev = internalVal;
+        const next = updater(prev);
+        if (Object.is(next, prev)) return;
+        internalVal = next;
+        notifies++;
+      }
+    };
+    const badPrevAdapter = createCtx({
+      memoizedState: {
+        memoizedState: { enabled: true, store },
+        next: { memoizedState: { onlyShowFirstFewConvos: {} }, queue: { value: {} }, next: null }
+      }
+    });
+    badPrevAdapter.setSidebarProjectLimit(2);
+    assert.equal(calls, 1);
+    assert.equal(notifies, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(internalVal)), { onlyShowFirstFewConvos: {} });
+    badPrevAdapter.dispose();
+  }
+
+  // 5. Legacy useState (queue.dispatch) takes precedence over sibling externalStore.setValue
+  let legacyDispatches = 0;
+  const siblingZra = createSidebarExternalStore({ onlyShowFirstFewConvos: { p1: false } });
+  const legacyAdapter = createCtx({
+    memoizedState: {
+      memoizedState: { enabled: true, store: siblingZra.store },
+      next: {
+        memoizedState: { onlyShowFirstFewConvos: { p1: false } },
+        queue: { dispatch() { legacyDispatches++; } },
+        next: null
+      }
+    }
+  });
+  legacyAdapter.setSidebarProjectLimit(2);
+  assert.equal(legacyDispatches, 1);
+  assert.equal(siblingZra.setValueCalls, 0);
+  legacyAdapter.dispose();
+});
+
 test('composerCascadeId resolves nearest conversationId or effectiveCascadeId for side-question and split-pane composers',()=>{
   const context=vm.createContext({document:{querySelector:()=>null}});
   vm.runInContext(readFileSync(new URL('../lib/native-client.js',import.meta.url),'utf8'),context);
@@ -2373,7 +2904,7 @@ test('capabilities walks the React Fiber ancestor chain once per call', () => {
         email: 'dev@example.com',
         name: 'Dev',
         userTier: { id: 'pro', name: 'Pro' },
-        cascadeModelConfigData: { clientModelConfigs: [{ label: 'Gemini 4 Carbon', modelId: 'gemini-4-carbon' }] }
+        cascadeModelConfigData: { clientModelConfigs: [{ label: 'Gemini 4 Carbon', modelId: 'gemini-carbon' }] }
       }
     }),
     dispatch() {}
@@ -2731,4 +3262,472 @@ test('executionState ignores only generation errors known to precede the active 
   assert.equal(errorFor([1, 2]), 'HTTP 429');
   assert.equal(errorFor([]), 'HTTP 429');
   assert.equal(errorFor(undefined), 'HTTP 429');
+});
+
+test('executionState reports a used up quota from the reason code in any message language', () => {
+  const details = reason => `HTTP 429 Too Many Requests {"error":{"details":[{"reason": "${reason}"}],"status": "RESOURCE_EXHAUSTED"}}`;
+  let error;
+  const state = { conversationId: 'current', status: 1, turns: [{ startStepIndex: 0 }], get trajectorySlice() {
+    return { stepsSlice: { startIndex: 0 }, stepsInSlice: [{ step: { case: 'userInput' }, status: 3 }, { step: { case: 'errorMessage', value: { error } }, status: 3 }] };
+  } };
+  const value = { cascadeContext: { state: { agentStateProvider: { getState: () => state } } } };
+  const element = { '__reactFiber$fixture': { tag: 10, type: {}, memoizedProps: { value }, return: null } };
+  const context = vm.createContext({ document: { querySelector: () => element, querySelectorAll: () => [element] } });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const live = () => context.__agyNativeAdapter.executionState('current').live;
+  error = { userErrorMessage: '个人限额已达上限。', shortError: 'RESOURCE_EXHAUSTED (code 429): 个人限额已达上限。', fullError: details('QUOTA_EXHAUSTED') };
+  assert.equal(live().errorText, '个人限额已达上限。');
+  assert.equal(live().quotaExhausted, true);
+  error = { userErrorMessage: '请求过于频繁', fullError: details('RATE_LIMIT_EXCEEDED') };
+  assert.equal(live().quotaExhausted, undefined);
+});
+
+test('executionState handles turnHasLiveStep, modifiedResponse, latestExecutorTerminationReason, and staleNotFullyIdle suppression', () => {
+  const summaries = {
+    'main-conv': {
+      status: 1,
+      notFullyIdle: true,
+      hasRunningSubagents: true,
+      latestExecutorTerminationReason: 4,
+      terminationReason: 0,
+      lastModifiedTime: { seconds: 1700001000 }
+    },
+    'sub-done': {
+      parentConversationId: 'main-conv',
+      status: 1,
+      terminationReason: 2,
+      lastModifiedTime: { seconds: 1700000800 }
+    },
+    'other-terminal': {
+      status: 1,
+      notFullyIdle: true,
+      latestExecutorTerminationReason: 2,
+      lastModifiedTime: { seconds: 1700001000 }
+    }
+  };
+  let agentState = {
+    conversationId: 'main-conv',
+    status: 1,
+    executorMetadata: { terminationReason: 0 },
+    turns: [{ startStepIndex: 0 }, { startStepIndex: 2 }],
+    trajectorySlice: {
+      stepsSlice: { startIndex: 0 },
+      stepsInSlice: [
+        { step: { case: 'userInput', value: {} }, status: 3 },
+        // Historical run_command in a prior turn (even if status=2) must not block staleNotFullyIdle.
+        { step: { case: 'runCommand', value: {} }, status: 2, metadata: { toolCall: { name: 'run_command' } } },
+        { step: { case: 'userInput', value: {} }, status: 3 },
+        // Completed tool step (status=3) in the current turn is not a live step.
+        { step: { case: 'runCommand', value: {} }, status: 3, metadata: { toolCall: { name: 'run_command' } } },
+        // Empty response with non-empty modifiedResponse still counts as a completed reply.
+        { step: { case: 'plannerResponse', value: { response: '', modifiedResponse: 'All done.' } }, status: 3 }
+      ]
+    }
+  };
+  const reduxStore = {
+    getState: () => ({ trajectorySummaries: { summaries } }),
+    dispatch() {}
+  };
+  const rootEl = {
+    '__reactFiber$stale': {
+      tag: 10,
+      type: {},
+      memoizedProps: { value: { store: reduxStore } },
+      return: {
+        tag: 10,
+        type: {},
+        memoizedProps: { value: { cascadeContext: { state: { agentStateProvider: { getState: () => agentState } } } } },
+        return: null
+      }
+    }
+  };
+  const context = vm.createContext({
+    location: { pathname: '/c/main-conv' },
+    document: { querySelector: () => rootEl, querySelectorAll: () => [rootEl] }
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+
+  // 1. Completed turn with modifiedResponse and only done subagents suppresses stale notFullyIdle.
+  const suppressed = JSON.parse(JSON.stringify(adapter.executionState('main-conv')));
+  assert.equal(suppressed.staleNotFullyIdle, true);
+  assert.equal(suppressed.notFullyIdle, undefined);
+  assert.equal(suppressed.live.hasResponse, true);
+  assert.equal(suppressed.terminationReason, 4, 'Falls back from 0 to summary.latestExecutorTerminationReason');
+  assert.deepEqual([...adapter.runningConversationIds()], [], 'Suppresses staleNotFullyIdle and terminal latestExecutorTerminationReason');
+  assert.deepEqual(JSON.parse(JSON.stringify(adapter.runningConversations())), []);
+  assert.equal(adapter.activeChildStatusMap(['main-conv'], 'main-conv').has('main-conv'), false);
+
+  // 2. Non-zero executorMetadata.terminationReason takes precedence over summary fallback.
+  agentState = { ...agentState, executorMetadata: { terminationReason: 2 } };
+  assert.equal(adapter.executionState('main-conv').terminationReason, 2);
+
+  // 3. Whitespace-only modifiedResponse falls back to response text.
+  agentState = {
+    ...agentState,
+    executorMetadata: { terminationReason: 0 },
+    trajectorySlice: {
+      stepsSlice: { startIndex: 0 },
+      stepsInSlice: [
+        { step: { case: 'userInput', value: {} }, status: 3 },
+        { step: { case: 'plannerResponse', value: { response: 'Plain response', modifiedResponse: '   ' } }, status: 3 }
+      ]
+    },
+    turns: [{ startStepIndex: 0 }]
+  };
+  const fallbackResp = JSON.parse(JSON.stringify(adapter.executionState('main-conv')));
+  assert.equal(fallbackResp.live.hasResponse, true);
+  assert.equal(fallbackResp.staleNotFullyIdle, true);
+
+  // 4. Current-turn step with status=2 (RUNNING) blocks staleNotFullyIdle.
+  agentState = {
+    ...agentState,
+    trajectorySlice: {
+      stepsSlice: { startIndex: 0 },
+      stepsInSlice: [
+        { step: { case: 'userInput', value: {} }, status: 3 },
+        { step: { case: 'runCommand', value: {} }, status: 2, metadata: { toolCall: { name: 'run_command' } } },
+        { step: { case: 'plannerResponse', value: { response: 'Running command...' } }, status: 3 }
+      ]
+    }
+  };
+  const liveRunning = JSON.parse(JSON.stringify(adapter.executionState('main-conv')));
+  assert.equal(liveRunning.staleNotFullyIdle, undefined);
+  assert.equal(liveRunning.notFullyIdle, true);
+  assert.ok(adapter.runningConversationIds().includes('main-conv'));
+
+  // 5. Current-turn step with status=9 (WAITING) blocks staleNotFullyIdle.
+  agentState = {
+    ...agentState,
+    trajectorySlice: {
+      stepsSlice: { startIndex: 0 },
+      stepsInSlice: [
+        { step: { case: 'userInput', value: {} }, status: 3 },
+        { step: { case: 'runCommand', value: {} }, status: 9, metadata: { toolCall: { name: 'run_command' } } },
+        { step: { case: 'plannerResponse', value: { response: 'Waiting for approval' } }, status: 3 }
+      ]
+    }
+  };
+  const liveWaiting = JSON.parse(JSON.stringify(adapter.executionState('main-conv')));
+  assert.equal(liveWaiting.staleNotFullyIdle, undefined);
+  assert.equal(liveWaiting.notFullyIdle, true);
+  assert.equal(liveWaiting.live.waiting, true);
+});
+
+test('collectActiveChildren, runningConversationIds, and activeChildStatusMap filter single-level and nested zombie subagents without killing valid active tasks', () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const summaries = {
+    // Root with a single-level zombie (parent moved on by >= 60s) and a stale notFullyIdle flag
+    'root-single': {
+      status: 1,
+      notFullyIdle: false,
+      lastModifiedTime: { seconds: nowSec - 10 }
+    },
+    'sub-zombie-moved': {
+      parentConversationId: 'root-single',
+      nestingDepth: 1,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: nowSec - 120 }
+    },
+    // Root with a two-level nested zombie chain (both idle + notFullyIdle, finished close together while root moved on)
+    'root-nested-moved': {
+      status: 1,
+      notFullyIdle: false,
+      lastModifiedTime: { seconds: nowSec - 5 }
+    },
+    'sub-mid-moved': {
+      parentConversationId: 'root-nested-moved',
+      nestingDepth: 1,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: nowSec - 180 }
+    },
+    'sub-leaf-moved': {
+      parentConversationId: 'sub-mid-moved',
+      nestingDepth: 2,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: nowSec - 185 }
+    },
+    // Root with a two-level nested zombie chain via longIdle (>= 600s) even when root timestamp matches
+    'root-nested-long': {
+      status: 1,
+      notFullyIdle: false,
+      lastModifiedTime: { seconds: nowSec - 900 }
+    },
+    'sub-mid-long': {
+      parentConversationId: 'root-nested-long',
+      nestingDepth: 1,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: nowSec - 900 }
+    },
+    'sub-leaf-long': {
+      parentConversationId: 'sub-mid-long',
+      nestingDepth: 2,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: nowSec - 905 }
+    },
+    // Active two-level chain: leaf is genuinely running (status=2) -> must keep leaf, mid, and root active
+    'root-live-nested': {
+      status: 1,
+      notFullyIdle: false,
+      lastModifiedTime: { seconds: nowSec - 5 }
+    },
+    'sub-mid-live': {
+      parentConversationId: 'root-live-nested',
+      nestingDepth: 1,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: nowSec - 1200 }
+    },
+    'sub-leaf-live': {
+      parentConversationId: 'sub-mid-live',
+      nestingDepth: 2,
+      status: 2,
+      lastModifiedTime: { seconds: nowSec - 1200 }
+    },
+    // Fresh idle child with notFullyIdle below thresholds (< 60s behind parent, < 600s idle) must NOT be killed
+    'root-fresh': {
+      status: 1,
+      notFullyIdle: false,
+      lastModifiedTime: { seconds: nowSec - 10 }
+    },
+    'sub-fresh': {
+      parentConversationId: 'root-fresh',
+      nestingDepth: 1,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: nowSec - 35 }
+    },
+    // Missing or invalid timestamps must NOT cause false zombie pruning
+    'root-no-ts': {
+      status: 1,
+      notFullyIdle: false,
+      lastModifiedTime: { seconds: nowSec - 10 }
+    },
+    'sub-no-ts': {
+      parentConversationId: 'root-no-ts',
+      nestingDepth: 1,
+      status: 1,
+      notFullyIdle: true
+    },
+    'sub-bad-ts': {
+      parentConversationId: 'root-no-ts',
+      nestingDepth: 1,
+      status: 1,
+      notFullyIdle: true,
+      lastModifiedTime: { seconds: 'not-a-number' }
+    },
+    // Genuinely active top-level conversation must remain in runningConversationIds
+    'root-running': {
+      status: 2,
+      lastModifiedTime: { seconds: nowSec - 2 }
+    }
+  };
+
+  const reduxStore = {
+    getState: () => ({ trajectorySummaries: { summaries } }),
+    dispatch() {}
+  };
+  const rootEl = {
+    '__reactFiber$zombie': {
+      tag: 10,
+      type: {},
+      memoizedProps: { value: { store: reduxStore } },
+      return: null
+    }
+  };
+  const context = vm.createContext({
+    location: { pathname: '/c/root-single' },
+    document: { querySelector: () => rootEl, querySelectorAll: () => [] }
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+
+  // Non-mock integration assertions on runningConversationIds()
+  const runningIds = new Set(adapter.runningConversationIds());
+  for (const zombieId of [
+    'sub-zombie-moved', 'root-single',
+    'sub-mid-moved', 'sub-leaf-moved', 'root-nested-moved',
+    'sub-mid-long', 'sub-leaf-long', 'root-nested-long'
+  ]) {
+    assert.equal(runningIds.has(zombieId), false, `runningConversationIds() must not leak zombie/idle ID ${zombieId}`);
+  }
+  for (const activeId of [
+    'root-running',
+    'sub-leaf-live', 'sub-mid-live', 'root-live-nested',
+    'sub-fresh', 'root-fresh',
+    'sub-no-ts', 'sub-bad-ts', 'root-no-ts'
+  ]) {
+    assert.equal(runningIds.has(activeId), true, `runningConversationIds() must preserve genuinely active ID ${activeId}`);
+  }
+
+  // Verify subagents() marks pruned zombies as 'done' and preserves valid active subagents
+  const nestedMovedSubs = Object.fromEntries(adapter.subagents('root-nested-moved').map(s => [s.id, s.status]));
+  assert.deepEqual(nestedMovedSubs, { 'sub-mid-moved': 'done', 'sub-leaf-moved': 'done' });
+  const nestedLongSubs = Object.fromEntries(adapter.subagents('root-nested-long').map(s => [s.id, s.status]));
+  assert.deepEqual(nestedLongSubs, { 'sub-mid-long': 'done', 'sub-leaf-long': 'done' });
+  const liveNestedSubs = Object.fromEntries(adapter.subagents('root-live-nested').map(s => [s.id, s.status]));
+  assert.deepEqual(liveNestedSubs, { 'sub-mid-live': 'running', 'sub-leaf-live': 'running' });
+
+  // Verify activeChildStatusMap() agrees with runningConversationIds()
+  const childMap = adapter.activeChildStatusMap(['root-single', 'root-nested-moved', 'root-live-nested'], 'root-single');
+  assert.equal(childMap.has('sub-zombie-moved'), false);
+  assert.equal(childMap.has('sub-mid-moved'), false);
+  assert.equal(childMap.has('sub-leaf-moved'), false);
+  assert.equal(childMap.has('sub-mid-long'), false);
+  assert.equal(childMap.has('sub-leaf-long'), false);
+  assert.equal(childMap.get('sub-leaf-live'), 'running');
+  assert.equal(childMap.get('sub-mid-live'), 'running');
+  assert.equal(childMap.get('root-running'), 'running');
+
+  adapter.dispose();
+});
+
+test('Antigravity 2.42+/2.43.0 official i18n: readLiveAgentState and refreshSidebarList work without English aria-labels', async t => {
+  const { JSDOM } = await import('jsdom');
+  const { window } = new JSDOM(`
+    <div role="navigation" aria-label="边栏" class="h-full w-full flex flex-col pb-2 bg-sidebar">
+      <div data-testid="sidebar-navigation-items"><a href="/customizations">插件</a></div>
+    </div>
+    <div data-testid="conversation-view">
+      <div data-testid="agent-input-box">
+        <div role="textbox" aria-label="消息输入框"></div>
+      </div>
+    </div>
+  `);
+  t.after(() => window.close());
+  const { document } = window;
+  const navDiv = document.querySelector('[role="navigation"]');
+  const inputBox = document.querySelector('[data-testid="agent-input-box"]');
+
+  let sidebarState = { onlyShowFirstFewConvos: { p1: false } };
+  let dispatchCount = 0;
+  navDiv['__reactFiber$sb'] = {
+    memoizedState: {
+      memoizedState: sidebarState,
+      queue: {
+        dispatch(updater) {
+          dispatchCount++;
+          sidebarState = typeof updater === 'function' ? updater(sidebarState) : updater;
+          navDiv['__reactFiber$sb'].memoizedState.memoizedState = sidebarState;
+        }
+      }
+    }
+  };
+
+  const liveAgentState = {
+    conversationId: 'conv-zh-243',
+    status: 2,
+    turns: [{ startStepIndex: 0 }],
+    trajectorySlice: {
+      stepsSlice: { startIndex: 0 },
+      stepsInSlice: [
+        { status: 3, step: { case: 'userInput', value: { userResponse: 'hi' } } },
+        { status: 2, step: { case: 'runCommand', value: {} }, metadata: { toolCall: { name: 'run_command' } } }
+      ]
+    }
+  };
+  inputBox['__reactFiber$input'] = {
+    return: {
+      tag: 10,
+      memoizedProps: {
+        value: {
+          cascadeContext: {
+            state: {
+              agentStateProvider: { getState: () => liveAgentState }
+            }
+          }
+        }
+      },
+      return: null
+    }
+  };
+
+  const nativeFlat = args => args.groups;
+  const context = vm.createContext({
+    document,
+    location: { pathname: '/c/conv-zh-243' },
+    __agyNativeBindings: { names: { resolve: 'sjc', segment: 'Yyc', menu: 'lHc', sidebarItems: 's0d' } },
+    s0d: nativeFlat
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+
+  // 1. executionState finds live state via [data-testid="agent-input-box"] even when aria-label is localized ("消息输入框")
+  const exec = adapter.executionState('conv-zh-243');
+  assert.equal(exec?.conversationId, 'conv-zh-243');
+  assert.equal(exec?.status, 2);
+
+  // 2. refreshSidebarList finds <div role="navigation" class="... bg-sidebar"> via sidebar-navigation-items closest()
+  adapter.setEnabled(true);
+  adapter.setSidebarProjectLimit(3);
+  assert.equal(dispatchCount, 1);
+
+  adapter.dispose();
+});
+
+test('prompt rewrites keep file references and slash commands as real composer nodes', () => {
+  const text = value => ({ type: 'text', text: value });
+  const root = (...children) => ({ root: { type: 'root', children: [{ type: 'paragraph', children }] } });
+  const chip = (trigger, value, data) => ({ trigger, value, data: { data: JSON.stringify(data) }, type: 'contextScopeItemMention', version: 1 });
+  const file = chip('@', 'contextScopeItemMention', { file: { absoluteUri: 'file:///home/someone/secret-client/app%20one.js' } });
+  const slash = chip('/', 'compact', { slashCommand: { info: { name: 'compact' } } });
+  let content;
+  const editor = { getEditorState: () => ({ toJSON: () => content }), setEditorState(next) { content = next; return true; }, focus() {} };
+  const context = vm.createContext({
+    location: { pathname: '/' }, document: { querySelector: () => null, querySelectorAll: () => [] }, setTimeout, clearTimeout,
+    LN: items => JSON.stringify(root(...items.map(({ chunk }) => text(chunk.value)))),
+    IJ: (_, json) => JSON.parse(json)
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+  const read = (...nodes) => { content = root(...nodes); return adapter.composerReferences(adapter.readComposerDraft(editor).snapshot); };
+  const nodes = () => JSON.parse(JSON.stringify(content.root.children[0].children));
+
+  // The model sees a readable token without the local path, and the original nodes come back around the new text.
+  let draft = read(slash, text(' fix '), file, text(' please'));
+  assert.equal(draft.text, '{{ref1}} fix {{ref2}} please');
+  assert.deepEqual(Array.from(draft.references, ref => ref.label), ['/compact', '@app one.js (file)']);
+  assert.equal(adapter.applyComposerRewrite('{{ref1}} Find why {{ ref2 }} fails.', draft.references, editor), ' Find why  fails.');
+  assert.deepEqual(nodes(), [slash, text(' Find why '), file, text(' fails.')]);
+
+  // A lost reference writes nothing. A leading slash command is put back first even if the model moved or dropped it.
+  draft = read(slash, text(' fix '), file);
+  const before = nodes();
+  assert.equal(adapter.applyComposerRewrite('{{ref1}} Fix the crash.', draft.references, editor), '');
+  assert.deepEqual(nodes(), before);
+  assert.equal(typeof adapter.applyComposerRewrite('Fix {{ref2}} with {{ref1}} now.', draft.references, editor), 'string');
+  assert.deepEqual(nodes(), [slash, text(' Fix '), file, text(' with now.')]);
+
+  // A repeated token becomes its label, so one reference never turns into two.
+  draft = read(text('fix '), file);
+  adapter.applyComposerRewrite('Fix {{ref1}}. Only {{ref1}}.', draft.references, editor);
+  assert.deepEqual(nodes(), [text('Fix '), file, text('. Only '), text('@app one.js (file)'), text('.')]);
+
+  // A typed command is protected too, a literal token in the draft does not collide, and plain drafts carry nothing.
+  draft = read(text('/plan add login'));
+  assert.equal(draft.text, '{{ref1}} add login');
+  assert.equal(adapter.applyComposerRewrite('Add a login page.', draft.references, editor), '/plan Add a login page.');
+  assert.equal(read(text('render {{ref1}} in '), file).text, 'render {{ref1}} in {{refx1}}');
+  assert.equal(read(text('look in /usr/bin')).references.length, 0);
+  assert.equal(read(text('/usr/bin/node crashes')).references.length, 0);
+  adapter.dispose();
+});
+
+test('composer drafts keep list items on separate lines with their markers', () => {
+  const item = value => ({ type: 'listitem', children: [{ type: 'text', text: value }] });
+  const json = { root: { type: 'root', children: [
+    { type: 'paragraph', children: [{ type: 'text', text: 'Fix:' }] },
+    { type: 'list', listType: 'bullet', children: [item('login'), item('logout')] },
+    { type: 'list', listType: 'number', start: 1, children: [item('build'), item('test')] }
+  ] } };
+  const editor = { getEditorState: () => ({ toJSON: () => json }), setEditorState() {} };
+  const context = vm.createContext({ location: { pathname: '/' }, document: { querySelector: () => null, querySelectorAll: () => [] }, setTimeout, clearTimeout });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  assert.equal(context.__agyNativeAdapter.readComposerDraft(editor).text, 'Fix:\n- login\n- logout\n1. build\n2. test');
+  context.__agyNativeAdapter.dispose();
 });
