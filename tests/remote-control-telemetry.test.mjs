@@ -656,7 +656,7 @@ function serializeLongRemote(state) {
   return JSON.parse(JSON.stringify(data));
 }
 
-test('trimming a long Remote Control trajectory keeps every turn complete and titled, and flags one that still cannot fit', () => {
+test('trimming a long Remote Control trajectory keeps every turn complete and titled, compacts 1500 turns via Pass 5, and flags an unshrinkable single turn', () => {
   const trimmed = serializeLongRemote(longRemoteState(400, 'x'.repeat(1500)));
   assert.equal(trimmed.oversized, undefined);
   assert.ok(JSON.stringify(trimmed).length <= 460000);
@@ -666,7 +666,43 @@ test('trimming a long Remote Control trajectory keeps every turn complete and ti
   assert.equal(parsed.telemetry.requestCount, 400);
   assert.equal(parsed.telemetry.outputTokens, 400 * 200);
 
-  assert.equal(serializeLongRemote(longRemoteState(1500, 'x'.repeat(1500))).oversized, true);
+  // 1500 turns exceed 460 KB after Pass 4, so Pass 5 compacts to a turn-aligned tail window instead of dropping.
+  const compacted = serializeLongRemote(longRemoteState(1500, 'x'.repeat(1500)));
+  assert.equal(compacted.oversized, undefined);
+  assert.ok(JSON.stringify(compacted).length <= 460000);
+  assert.equal(compacted.steps[0].type, 'USER_INPUT');
+  const parsedCompacted = parseRemoteTrajectorySession(RC_ID, compacted);
+  assert.ok(parsedCompacted.turns.length > 0 && parsedCompacted.turns.length < 1500);
+  const firstTurnIdx = 1500 - parsedCompacted.turns.length;
+  assert.ok(parsedCompacted.turns.every((turn, i) => turn.status === 'complete' && turn.prompt.startsWith(`Turn ${firstTurnIdx + i}:`)));
+  assert.ok(parsedCompacted.turns[parsedCompacted.turns.length - 1].prompt.startsWith('Turn 1499:'));
+  assert.equal(parsedCompacted.contextWindow.usedTokens, 10000);
+  assert.equal(parsedCompacted.contextWindow.maxTokens, 1000000);
+
+  // An unshrinkable single-turn payload (e.g. massive progress tool args preserved by Pass 1) still flags oversized.
+  const hugeProgressArgs = JSON.stringify({ steps: [{ title: 't'.repeat(5500), status: 'in_progress' }] });
+  const unshrinkableSteps = [
+    { type: 14, status: 3, metadata: { createdAt: { seconds: 1797150000n, nanos: 0 }, sourceTrajectoryStepInfo: { stepIndex: 0 } }, step: { case: 'userInput', value: { userResponse: 'Single huge turn' } } }
+  ];
+  for (let i = 1; i <= 20; i++) {
+    unshrinkableSteps.push({
+      type: 15,
+      status: 3,
+      metadata: { createdAt: { seconds: 1797150000n + BigInt(i), nanos: 0 }, completedAt: { seconds: 1797150001n + BigInt(i), nanos: 0 }, generatorModel: 1532, sourceTrajectoryStepInfo: { stepIndex: i } },
+      step: {
+        case: 'plannerResponse',
+        value: {
+          response: 'Working...',
+          toolCalls: Array.from({ length: 10 }, (_, j) => ({ id: `p-${i}-${j}`, name: 'update_steps', argumentsJson: hugeProgressArgs }))
+        }
+      }
+    });
+  }
+  const unshrinkable = serializeLongRemote({
+    status: 1,
+    trajectorySlice: { stepsSlice: { startIndex: 0 }, stepsInSlice: unshrinkableSteps, generatorMetadatasInSlice: [] }
+  });
+  assert.equal(unshrinkable.oversized, true);
 });
 
 function mountRemoteUi(t, { snapshots, subagents = [], onRequest = () => {} }) {
@@ -934,4 +970,308 @@ test('Issue #845: scrolling back in a remote conversation releases the plugin re
 
   adapter.dispose();
   assert.equal(handlers.scroll, undefined);
+});
+
+test('Issue #936: ensureRemoteTrajectory and fetchRemoteTrajectory tail-slice initialStepsSlice when stepCount > 4000', async () => {
+  const createdStreams = [];
+  const summaries = {
+    [RC_ID]: { status: 2, stepCount: 4500n, lastModifiedTime: { seconds: 1797160000n } },
+    [RC_SUB_ID]: { status: 1, stepCount: 4650, lastModifiedTime: { seconds: 1797160005n } },
+    'rc~inst123~small-convo': { status: 1, stepCount: 4000, lastModifiedTime: { seconds: 1797160010n } },
+    'rc~inst123~missing-count': { status: 1, lastModifiedTime: { seconds: 1797160015n } }
+  };
+  const service = {
+    forkConversation: async () => ({}),
+    createAgentStateProviderForConvo(cid, opts) {
+      let current = null;
+      const listeners = new Set();
+      const rec = { cid, opts, disposed: false, emit(st) { current = st; for (const fn of listeners) fn(st); } };
+      createdStreams.push(rec);
+      return {
+        getState: () => current,
+        onDidChange: fn => { listeners.add(fn); return { dispose: () => listeners.delete(fn) }; },
+        dispose: () => { rec.disposed = true; listeners.clear(); }
+      };
+    }
+  };
+  const reduxStore = { getState: () => ({ trajectorySummaries: { summaries }, projects: { projects: {} } }), dispatch() {} };
+  const rootEl = {
+    '__reactFiber$rc': {
+      tag: 10, type: {}, memoizedProps: { value: { store: reduxStore } },
+      return: { tag: 10, type: {}, memoizedProps: { value: service }, return: null }
+    }
+  };
+  const ctx = vm.createContext({
+    location: { pathname: `/c/${RC_ID}`, search: '' },
+    document: { querySelector: () => rootEl, querySelectorAll: () => [] },
+    setTimeout,
+    clearTimeout
+  });
+  vm.runInContext(clientSrc, ctx);
+  const adapter = ctx.__agyNativeAdapter;
+
+  adapter.ensureRemoteTrajectory(RC_ID);
+  assert.equal(createdStreams.length, 1);
+  assert.equal(createdStreams[0].opts.initialStepsSlice.startIndex, 500);
+  assert.equal(createdStreams[0].opts.initialGeneratorMetadatasSlice.startIndex, 0);
+
+  const subPromise = adapter.fetchRemoteTrajectory(RC_SUB_ID, { timeoutMs: 1000 });
+  assert.equal(createdStreams.length, 2);
+  assert.equal(createdStreams[1].opts.initialStepsSlice.startIndex, 650);
+  assert.equal(createdStreams[1].opts.initialGeneratorMetadatasSlice.startIndex, 0);
+  createdStreams[1].emit({ status: 1, trajectorySlice: { stepsSlice: { startIndex: 650 }, stepsInSlice: [{ type: 14, status: 3, step: { case: 'userInput', value: { userResponse: 'Hi' } } }], generatorMetadatasInSlice: [] } });
+  await subPromise;
+
+  const smallPromise = adapter.fetchRemoteTrajectory('rc~inst123~small-convo', { timeoutMs: 1000 });
+  assert.equal(createdStreams[2].opts.initialStepsSlice.startIndex, 0);
+  createdStreams[2].emit({ status: 1, trajectorySlice: { stepsSlice: { startIndex: 0 }, stepsInSlice: [{ type: 14, status: 3, step: { case: 'userInput', value: { userResponse: 'Small' } } }], generatorMetadatasInSlice: [] } });
+  await smallPromise;
+
+  const missingPromise = adapter.fetchRemoteTrajectory('rc~inst123~missing-count', { timeoutMs: 1000 });
+  assert.equal(createdStreams[3].opts.initialStepsSlice.startIndex, 0);
+  createdStreams[3].emit({ status: 1, trajectorySlice: { stepsSlice: { startIndex: 0 }, stepsInSlice: [{ type: 14, status: 3, step: { case: 'userInput', value: { userResponse: 'Missing' } } }], generatorMetadatasInSlice: [] } });
+  await missingPromise;
+
+  adapter.dispose();
+});
+
+test('Issue #936: serializeRemoteTrajectory and normalizeRemoteTrajectoryPayload retain newest 4000 steps and 2000 generations with real step indices', () => {
+  const tBase = 1797160000n;
+  // 4500 steps without sourceTrajectoryStepInfo.stepIndex -> must keep indices 500..4499
+  const stepsInSlice = [];
+  for (let i = 0; i < 4500; i++) {
+    const isUser = i % 2 === 0;
+    stepsInSlice.push(isUser
+      ? { type: 14, status: 3, metadata: { createdAt: { seconds: tBase + BigInt(i), nanos: 0 } }, step: { case: 'userInput', value: { userResponse: `Step ${i}` } } }
+      : { type: 15, status: 3, metadata: { createdAt: { seconds: tBase + BigInt(i), nanos: 0 }, completedAt: { seconds: tBase + BigInt(i + 1), nanos: 0 }, generatorModel: 1532 }, step: { case: 'plannerResponse', value: { response: `Reply ${i}` } } }
+    );
+  }
+  // 2200 generations -> must keep newest 2000 (200..2199) and latest contextWindow.usedTokens (10000 + 2199 * 10 = 31990)
+  const generatorMetadatasInSlice = [];
+  for (let g = 0; g < 2200; g++) {
+    const stepIdx = 4499 - (2199 - g) * 2;
+    generatorMetadatasInSlice.push({
+      executionId: `ex-${g}`,
+      stepIndices: [Math.max(1, stepIdx)],
+      metadata: {
+        case: 'chatModel',
+        value: {
+          model: 1532,
+          modelDisplayName: 'Gemini Neon (High)',
+          responseModel: 'gemini-4-neon-high',
+          customMetadata: { request_id: `req-g-${g}` },
+          usage: { model: 1532, inputTokens: 1000n, cacheReadTokens: BigInt(9000 + g * 10), outputTokens: 100n, apiProvider: 24 },
+          chatStartMetadata: {
+            contextWindowMetadata: {
+              estimatedTokensUsed: BigInt(10000 + g * 10),
+              maxContextTokens: 1000000n,
+              tokenBreakdown: { groups: [{ name: 'Messages', numTokens: BigInt(10000 + g * 10), items: [] }] }
+            }
+          },
+          timeToFirstToken: { seconds: 1n, nanos: 0 },
+          streamingDuration: { seconds: 1n, nanos: 0 }
+        }
+      }
+    });
+  }
+
+  const serialized = serializeLongRemote({
+    status: 1,
+    trajectorySlice: { stepsSlice: { startIndex: 0 }, stepsInSlice, generatorMetadatasInSlice }
+  });
+  assert.equal(serialized.oversized, undefined);
+  assert.ok(JSON.stringify(serialized).length <= 460000);
+  assert.equal(serialized.steps[serialized.steps.length - 1].stepIndex, 4499);
+  const parsed = parseRemoteTrajectorySession(RC_ID, serialized);
+  assert.equal(parsed.contextWindow.usedTokens, 31990);
+  assert.equal(parsed.contextWindow.maxTokens, 1000000);
+  assert.equal(parsed.contextWindow.categories[0].tokens, 31990);
+  assert.ok(parsed.turns[parsed.turns.length - 1].prompt.startsWith('Step 4498'));
+
+  // Direct normalizeRemoteTrajectoryPayload tail-slicing (>4000 steps without stepIndex, >2000 generations)
+  const rawSteps = Array.from({ length: 4500 }, (_, i) => ({
+    type: i % 2 === 0 ? 'USER_INPUT' : 'PLANNER_RESPONSE',
+    content: i % 2 === 0 ? `Direct ${i}` : `Answer ${i}`,
+    createdMs: 1797160000000 + i * 1000
+  }));
+  const rawGens = Array.from({ length: 2200 }, (_, g) => ({
+    executionId: `dg-${g}`,
+    stepIndices: [g * 2 + 1],
+    modelEnum: 1532,
+    inputTokens: 1000,
+    cacheReadTokens: 9000 + g * 10,
+    outputTokens: 100,
+    context: { usedTokens: 10000 + g * 10, maxTokens: 1000000, categories: [] }
+  }));
+  const normalized = normalizeRemoteTrajectoryPayload(RC_ID, { steps: rawSteps, generatorMetadata: rawGens });
+  assert.equal(normalized.steps.length, 4000);
+  assert.equal(normalized.steps[0].step_index, 500);
+  assert.equal(normalized.steps[3999].step_index, 4499);
+  assert.equal(normalized.database.generations.length, 2000);
+  assert.equal(normalized.database.generations[0].executionId, 'dg-200');
+  assert.equal(normalized.database.generations[1999].context.usedTokens, 31990);
+});
+
+test('Issue #936 / v2.20.29 compat: numTokens context breakdown parsing and step-ordered synthesized fallback generations', () => {
+  // 1. native-client serializeContextWindow prefers numTokens over estimatedTokens
+  const serialized = serializeLongRemote({
+    status: 1,
+    trajectorySlice: {
+      stepsSlice: { startIndex: 0 },
+      stepsInSlice: [
+        { type: 14, status: 3, metadata: { createdAt: { seconds: 1797160000n, nanos: 0 }, sourceTrajectoryStepInfo: { stepIndex: 0 } }, step: { case: 'userInput', value: { userResponse: 'Check numTokens' } } },
+        { type: 15, status: 3, metadata: { createdAt: { seconds: 1797160001n, nanos: 0 }, completedAt: { seconds: 1797160002n, nanos: 0 }, generatorModel: 1532, sourceTrajectoryStepInfo: { stepIndex: 1 } }, step: { case: 'plannerResponse', value: { response: 'Done' } } }
+      ],
+      generatorMetadatasInSlice: [{
+        executionId: 'ex-nt',
+        stepIndices: [1],
+        metadata: {
+          case: 'chatModel',
+          value: {
+            model: 1532,
+            usage: { model: 1532, inputTokens: 5000n, cacheReadTokens: 15000n, outputTokens: 200n },
+            chatStartMetadata: {
+              contextWindowMetadata: {
+                estimatedTokensUsed: 20000n,
+                maxContextTokens: 1000000n,
+                tokenBreakdown: {
+                  groups: [{
+                    name: 'System',
+                    numTokens: 12345n,
+                    estimatedTokens: 999n,
+                    items: [{ name: 'Rules', numTokens: 4321n, estimatedTokens: 111n }]
+                  }]
+                }
+              }
+            }
+          }
+        }
+      }]
+    }
+  });
+  assert.equal(serialized.generatorMetadata[0].context.categories[0].tokens, 12345);
+  assert.equal(serialized.generatorMetadata[0].context.categories[0].children[0].tokens, 4321);
+
+  // 2. normalizeRemoteTrajectoryPayload reads numTokens and inserts synthesized fallback generations in step order
+  const t0 = 1797160100000;
+  const raw = {
+    conversationId: RC_ID,
+    steps: [
+      { stepIndex: 0, type: 'USER_INPUT', content: 'Turn 1', createdMs: t0 },
+      {
+        stepIndex: 1,
+        type: 'PLANNER_RESPONSE',
+        content: 'Fallback turn 1',
+        generatorModel: 1532,
+        createdMs: t0 + 100,
+        viewableMs: t0 + 300,
+        finishedMs: t0 + 800,
+        completedMs: t0 + 800,
+        modelUsage: { model: 1532, inputTokens: 4000, cacheReadTokens: 1000, outputTokens: 150, requestId: 'fallback-step-1' }
+      },
+      { stepIndex: 2, type: 'USER_INPUT', content: 'Turn 2', createdMs: t0 + 1000 },
+      {
+        stepIndex: 3,
+        type: 'PLANNER_RESPONSE',
+        content: 'Covered turn 2',
+        generatorModel: 1532,
+        createdMs: t0 + 1100,
+        viewableMs: t0 + 1300,
+        finishedMs: t0 + 2300,
+        completedMs: t0 + 2300
+      }
+    ],
+    generatorMetadata: [{
+      executionId: 'gen-step-3',
+      stepIndices: [3],
+      modelEnum: 1532,
+      inputTokens: 2000,
+      cacheReadTokens: 18000,
+      outputTokens: 300,
+      ttftMs: 200,
+      streamingMs: 1000,
+      context: {
+        usedTokens: 20000,
+        maxTokens: 1000000,
+        groups: [
+          { name: 'System', numTokens: 5000, estimatedTokens: 100, items: [] },
+          { name: 'Messages', numTokens: 15000, estimatedTokens: 100, items: [{ name: 'Turn 1', numTokens: 9000, estimatedTokens: 40 }, { name: 'Turn 2', numTokens: 6000, estimatedTokens: 50 }] }
+        ]
+      }
+    }]
+  };
+
+  const normalized = normalizeRemoteTrajectoryPayload(RC_ID, raw);
+  assert.equal(normalized.database.generations.length, 2);
+  assert.deepEqual(normalized.database.generations[0].stepIndices, [1]);
+  assert.deepEqual(normalized.database.generations[1].stepIndices, [3]);
+  assert.equal(normalized.database.generations[1].context.categories[0].tokens, 5000);
+  assert.equal(normalized.database.generations[1].context.categories[1].tokens, 15000);
+  assert.equal(normalized.database.generations[1].context.categories[1].children[1].tokens, 6000);
+
+  const parsed = parseRemoteTrajectorySession(RC_ID, raw);
+  assert.equal(parsed.contextWindow.usedTokens, 20000);
+  assert.equal(parsed.contextWindow.categories[0].tokens, 5000);
+  assert.equal(parsed.contextWindow.categories[1].tokens, 15000);
+  assert.equal(parsed.contextWindow.categories[1].children[1].tokens, 6000);
+});
+
+test('Issue #936: Pass 5 handles no-USER_INPUT tail windows and drops taskMarkdown before flagging oversized', () => {
+  // Tail window with no USER_INPUT steps should compact without crashing and keep latest generation
+  const stepsNoUser = Array.from({ length: 2500 }, (_, i) => ({
+    type: 15,
+    status: 3,
+    metadata: { createdAt: { seconds: 1797160000n + BigInt(i), nanos: 0 }, completedAt: { seconds: 1797160001n + BigInt(i), nanos: 0 }, generatorModel: 1532, sourceTrajectoryStepInfo: { stepIndex: 1000 + i } },
+    step: { case: 'plannerResponse', value: { response: `Step ${1000 + i}: ${'a'.repeat(500)}` } }
+  }));
+  const gensNoUser = [{
+    executionId: 'latest-only',
+    stepIndices: [3499],
+    metadata: {
+      case: 'chatModel',
+      value: {
+        model: 1532,
+        usage: { model: 1532, inputTokens: 1000n, cacheReadTokens: 29000n, outputTokens: 200n },
+        chatStartMetadata: { contextWindowMetadata: { estimatedTokensUsed: 30000n, maxContextTokens: 1000000n } }
+      }
+    }
+  }];
+  const compactedNoUser = serializeLongRemote({
+    status: 1,
+    trajectorySlice: { stepsSlice: { startIndex: 1000 }, stepsInSlice: stepsNoUser, generatorMetadatasInSlice: gensNoUser }
+  });
+  assert.equal(compactedNoUser.oversized, undefined);
+  assert.ok(JSON.stringify(compactedNoUser).length <= 460000);
+  assert.equal(compactedNoUser.steps[compactedNoUser.steps.length - 1].stepIndex, 3499);
+  assert.equal(compactedNoUser.generatorMetadata.length, 1);
+  assert.equal(compactedNoUser.generatorMetadata[0].context.usedTokens, 30000);
+
+  // Single turn that fits only once taskMarkdown is dropped
+  const argChunk = JSON.stringify({ steps: [{ title: 'k'.repeat(5500), status: 'in_progress' }] });
+  const borderSteps = [
+    { type: 14, status: 3, metadata: { createdAt: { seconds: 1797160000n, nanos: 0 }, sourceTrajectoryStepInfo: { stepIndex: 0 } }, step: { case: 'userInput', value: { userResponse: 'Single borderline turn' } } }
+  ];
+  // 81 update_steps tool calls * ~5600 chars ~= 456 KB -> fits without 4 KB taskMarkdown, exceeds 460 KB with it
+  for (let i = 1; i <= 9; i++) {
+    borderSteps.push({
+      type: 15,
+      status: 3,
+      metadata: { createdAt: { seconds: 1797160000n + BigInt(i), nanos: 0 }, completedAt: { seconds: 1797160001n + BigInt(i), nanos: 0 }, generatorModel: 1532, sourceTrajectoryStepInfo: { stepIndex: i } },
+      step: {
+        case: 'plannerResponse',
+        value: {
+          response: 'Ok',
+          toolCalls: Array.from({ length: 9 }, (_, j) => ({ id: `b-${i}-${j}`, name: 'update_steps', argumentsJson: argChunk }))
+        }
+      }
+    });
+  }
+  const droppedTaskMd = serializeLongRemote({
+    status: 1,
+    artifactSnapshots: [{ uri: 'file:///tmp/task.md', content: `- [ ] ${'m'.repeat(5000)}` }],
+    trajectorySlice: { stepsSlice: { startIndex: 0 }, stepsInSlice: borderSteps, generatorMetadatasInSlice: [] }
+  });
+  assert.equal(droppedTaskMd.oversized, undefined);
+  assert.equal(droppedTaskMd.taskMarkdown, undefined);
+  assert.ok(JSON.stringify(droppedTaskMd).length <= 460000);
 });
