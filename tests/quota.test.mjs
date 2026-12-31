@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
@@ -640,11 +640,11 @@ function restoreTracker(t) {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const start = BASE, reset = BASE + 7 * 86_400_000, requests = [];
   let tracker = createQuotaTracker(dir), now = start + 60 * MINUTE, fraction = 1;
-  const read = (value = fraction) => tracker.observe(
-    [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: Number(value.toFixed(6)), resetTimeMs: reset }] }],
+  const read = (value = fraction, resetOverride = reset) => tracker.observe(
+    [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: Number(value.toFixed(6)), resetTimeMs: resetOverride }] }],
     requests.slice(), RATES, now, EMAIL).estimates[0];
   return {
-    read, requests, dir,
+    read, requests, dir, reset,
     get now() { return now; },
     wait(ms) { now += ms; },
     set(value) { fraction = value; },
@@ -797,4 +797,176 @@ test('a restore that left the curve is found through the older checkpoints (#885
       q.requests, RATES, q.now, EMAIL).estimates[0];
   }
   closeTo(estimate.estimateUsd, FULL_USD, 0.03, 'after passing the old level');
+});
+
+test('observed 100% mid-cycle reset after small (< 5%) pre-reset spend records restore without merging pre-reset usage', t => {
+  const q = restoreTracker(t);
+  // Fresh untouched cycle at 100% creates no quota-samples.json entry.
+  q.read(1);
+  assert.equal(existsSync(join(q.dir, 'quota-samples.json')), false);
+
+  // Spend 3% (< QUOTA_RESTORE_THRESHOLD = 5%) before the official mid-cycle 100% reset.
+  q.use(3);
+  q.wait(10 * MINUTE);
+  const resetAt = q.now;
+  q.set(1);
+  q.read(1);
+
+  const savedAfterReset = JSON.parse(readFileSync(join(q.dir, 'quota-samples.json'), 'utf8'))[0];
+  assert.equal(savedAfterReset.restoredAt, resetAt);
+  assert.equal(savedAfterReset.partialRestore, undefined);
+  assert.equal(savedAfterReset.curve[savedAfterReset.curve.length - 1].fraction, 1);
+  assert.deepEqual(savedAfterReset.checkpoints, []);
+
+  // Post-reset spend of 4% should estimate 100% from post-reset requests only (no +75% inflation).
+  const estimate = q.use(4);
+  assert.equal(estimate.observedRequests, 4);
+  closeTo(estimate.estimateUsd, FULL_USD, 0.01, 'small pre-reset spend before 100% reset');
+});
+
+test('tiny upward jitter below RESET_REBOUND_THRESHOLD (0.995 -> 1.0) does not trigger a restore', t => {
+  const q = restoreTracker(t);
+  q.requests.push(request(q.now));
+  q.wait(5 * MINUTE);
+  q.set(0.995);
+  q.read();
+  q.wait(5 * MINUTE);
+  q.read(1);
+
+  const saved = JSON.parse(readFileSync(join(q.dir, 'quota-samples.json'), 'utf8'))[0];
+  assert.equal(saved.restoredAt, undefined);
+  assert.equal(saved.curve[saved.curve.length - 1].fraction, 0.995);
+});
+
+test('unpolled pre-reset requests billed before an observed 100% reset are excluded', t => {
+  const q = restoreTracker(t);
+  q.use(10);
+  // Two requests finish after the last < 1 poll (0.90) but before the official 100% reset poll.
+  q.wait(5 * MINUTE);
+  q.requests.push(request(q.now), request(q.now + 30_000));
+  q.wait(10 * MINUTE);
+  const resetAt = q.now;
+  q.set(1);
+  q.read(1);
+
+  const estimate = q.use(4);
+  assert.equal(estimate.cycleStartMs, resetAt);
+  assert.equal(estimate.observedRequests, 4);
+  closeTo(estimate.estimateUsd, FULL_USD, 0.01, 'excludes unpolled pre-reset requests');
+});
+
+test('observed 100% reset followed by repeated idle 1.0 polls and first < 1 poll at 0.94 keeps first restoredAt and avoids false partialRestore', async t => {
+  const q = restoreTracker(t);
+  q.use(25);
+  q.wait(10 * MINUTE);
+  const firstResetAt = q.now;
+  q.set(1);
+  q.read(1);
+
+  const samplesPath = join(q.dir, 'quota-samples.json');
+  const resetMtime = statSync(samplesPath).mtimeMs;
+
+  // Settlement-delayed post-reset request arrives while server still reports 1.0 on repeated idle polls.
+  q.wait(2 * MINUTE);
+  q.requests.push(request(q.now));
+  for (let i = 0; i < 3; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    q.wait(2 * MINUTE);
+    q.read(1);
+    assert.equal(statSync(samplesPath).mtimeMs, resetMtime, `idle 1.0 poll ${i + 1} must not rewrite quota-samples.json`);
+  }
+  const savedIdle = JSON.parse(readFileSync(samplesPath, 'utf8'))[0];
+  assert.equal(savedIdle.restoredAt, firstResetAt);
+
+  // Five more post-reset requests finish and the first < 1 poll lands at 0.94 (< QUOTA_RESTORE_FULL = 0.95).
+  for (let i = 0; i < 5; i++) {
+    q.wait(MINUTE);
+    q.requests.push(request(q.now));
+  }
+  q.wait(5 * MINUTE);
+  const estimate = q.read(0.94);
+  const savedAfterDrop = JSON.parse(readFileSync(samplesPath, 'utf8'))[0];
+  assert.equal(savedAfterDrop.restoredAt, firstResetAt);
+  assert.equal(savedAfterDrop.partialRestore, undefined);
+  assert.equal(savedAfterDrop.hasRemoteGap, undefined);
+  assert.equal(estimate.observedRequests, 6);
+  closeTo(estimate.estimateUsd, FULL_USD, 0.01, 'first < 1 poll at 0.94 after 100% reset');
+});
+
+test('faster uncached post-reset burn crossing <= from.fraction retains restore instead of retroactively clearing restoredAt', t => {
+  const q = restoreTracker(t);
+  // Pre-reset: heavily cached traffic (20M cacheReadTokens + 1M inputTokens per 1% => $6/1%, 21M raw tokens/1%).
+  for (let i = 0; i < 30; i++) {
+    q.requests.push({
+      ...request(q.now),
+      inputTokens: 1_000_000,
+      cacheReadTokens: 20_000_000,
+      outputTokens: 0
+    });
+    q.wait(10 * MINUTE);
+    q.set(1 - (i + 1) * 0.01);
+    q.read();
+  }
+
+  // Official mid-cycle 100% reset.
+  q.wait(30 * MINUTE);
+  const resetAt = q.now;
+  q.set(1);
+  q.read(1);
+
+  // Post-reset: faster uncached burn (1M inputTokens = $2/2% => $1/1%, 6x cheaper per % and 42x fewer raw tokens per %!).
+  // Multiple declining readings cross below from.fraction (0.70) down to 0.50.
+  let estimate;
+  for (let i = 1; i <= 25; i++) {
+    q.requests.push({
+      ...request(q.now),
+      inputTokens: 1_000_000,
+      cacheReadTokens: 0,
+      outputTokens: 0
+    });
+    q.wait(10 * MINUTE);
+    q.set(1 - i * 0.02);
+    estimate = q.read();
+    if (i >= 3) {
+      closeTo(estimate.estimateUsd, 100, 0.02, `post-reset step ${i} (fraction ${(1 - i * 0.02).toFixed(2)})`);
+    }
+  }
+  const saved = JSON.parse(readFileSync(join(q.dir, 'quota-samples.json'), 'utf8'))[0];
+  assert.equal(saved.restoredAt, resetAt);
+  assert.equal(estimate.observedRequests, 25);
+  closeTo(estimate.estimateUsd, 100, 0.01, 'retains restore after crossing <= from.fraction');
+});
+
+test('observed 100% reset with resetTimeMs: null updates the active unexpired cycle and keeps saved.resetTimeMs', t => {
+  const q = restoreTracker(t);
+  q.use(20);
+  q.wait(15 * MINUTE);
+  const resetAt = q.now;
+  q.set(1);
+  const atReset = q.read(1, null);
+  assert.equal(atReset.resetTimeMs, null);
+  assert.equal(atReset.cycleStartMs, resetAt);
+
+  const saved = JSON.parse(readFileSync(join(q.dir, 'quota-samples.json'), 'utf8'))[0];
+  assert.equal(saved.resetTimeMs, q.reset);
+  assert.equal(saved.restoredAt, resetAt);
+  assert.equal(saved.curve[saved.curve.length - 1].fraction, 1);
+
+  // Subsequent < 1 readings with restored resetTimeMs use the recorded 100% baseline.
+  const estimate = q.use(6);
+  assert.equal(estimate.cycleStartMs, resetAt);
+  assert.equal(estimate.observedRequests, 6);
+  closeTo(estimate.estimateUsd, FULL_USD, 0.01, 'after null-resetTimeMs 100% reset');
+});
+
+test('a single bogus 100% poll dropping directly back with zero requests still clears restoredAt', t => {
+  const q = restoreTracker(t);
+  q.use(40);
+  q.wait(5 * MINUTE);
+  q.read(1);
+  q.wait(5 * MINUTE);
+  const recovered = q.read(0.6);
+  const saved = JSON.parse(readFileSync(join(q.dir, 'quota-samples.json'), 'utf8'))[0];
+  assert.equal(saved.restoredAt, undefined);
+  closeTo(recovered.estimateUsd, FULL_USD, 0.01, 'recovered after bogus 100% poll');
 });
